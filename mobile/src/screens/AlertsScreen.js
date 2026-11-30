@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AppState,
   ActivityIndicator,
   Alert,
   Pressable,
@@ -12,7 +13,8 @@ import * as Location from "expo-location";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "../context/AuthContext";
 import api, { getErrorMessage } from "../services/api";
-import { connectSocket } from "../services/socket";
+import { recordDiagnostic, updateDiagnosticState } from "../services/diagnostics";
+import { connectSocket, emitSocketEvent } from "../services/socket";
 import { colors } from "../theme";
 import { EmptyState, ErrorBanner, Panel, PrimaryButton, ScreenTitle } from "../components/Ui";
 import InvitationCard from "../components/InvitationCard";
@@ -44,6 +46,7 @@ export default function AlertsScreen() {
   const activePoolRef = useRef(null);
   const socketRef = useRef(null);
   const locationRef = useRef(null);
+  const lastHttpLocationAttemptRef = useRef(0);
 
   useEffect(() => { activePoolRef.current = activePool; }, [activePool]);
   useEffect(() => { locationRef.current = myLocation; }, [myLocation]);
@@ -62,15 +65,48 @@ export default function AlertsScreen() {
   const refreshPools = useCallback(async () => {
     try {
       const response = await api.get("/pools/active");
-      setActivePool(response.data.activePool || null);
+      const pool = response.data.activePool || null;
+      setActivePool(pool);
       setInvitations(response.data.pendingInvitations || []);
       setLoadError("");
+      updateDiagnosticState({ activePoolStatus: pool?.status || "none" });
+      recordDiagnostic("success", "Pool", "Pool and invitation state refreshed", {
+        activeStatus: pool?.status || "none",
+        pendingInvitations: response.data.pendingInvitations?.length || 0,
+      });
     } catch (error) {
+      recordDiagnostic("error", "Pool", "Could not refresh pool and invitation state", {
+        status: error?.response?.status || "no response",
+      });
       setLoadError(getErrorMessage(error, "Could not load your alerts."));
     } finally {
       setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    let refreshing = false;
+    const refreshIfActive = async () => {
+      if (refreshing || AppState.currentState !== "active") return;
+      refreshing = true;
+      try {
+        await refreshPools();
+      } finally {
+        refreshing = false;
+      }
+    };
+    const interval = setInterval(refreshIfActive, 30000);
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        recordDiagnostic("info", "App", "App returned to foreground; refreshing SOS state");
+        refreshIfActive();
+      }
+    });
+    return () => {
+      clearInterval(interval);
+      subscription.remove();
+    };
+  }, [refreshPools]);
 
   useEffect(() => {
     let active = true;
@@ -88,11 +124,19 @@ export default function AlertsScreen() {
       setSocket(connection);
       setSocketConnected(true);
       const currentPool = activePoolRef.current;
-      if (currentPool?.status === "active") connection.emit("join-pool", idString(currentPool._id));
+      if (currentPool?.status === "active") {
+        recordDiagnostic("info", "Pool", "Rejoining active pool after socket connection", {
+          poolId: idString(currentPool._id),
+        });
+        emitSocketEvent(connection, "join-pool", idString(currentPool._id), {
+          poolId: idString(currentPool._id),
+        });
+      }
     });
     connection.on("disconnect", () => setSocketConnected(false));
     connection.on("pool-invitation", (data) => {
       const poolId = idString(data.poolId);
+      recordDiagnostic("success", "SOS", "Nearby SOS invitation received", { poolId });
       setInvitations((previous) => {
         if (previous.some((item) => idString(item.poolId) === poolId)) return previous;
         return [{
@@ -106,10 +150,12 @@ export default function AlertsScreen() {
       Alert.alert("Nearby SOS", `${data.senderName || "Someone"} needs help nearby. Review the invitation in Alerts.`);
     });
     connection.on("pool-joined", (data) => {
+      recordDiagnostic("success", "Pool", "Socket joined emergency pool", { poolId: data?.poolId });
       if (data?.poolId) loadPool(data.poolId);
     });
     connection.on("pool-member-joined", (data) => {
       if (!data?.user) return;
+      recordDiagnostic("info", "Pool", "A member joined the emergency pool", { poolId: data.poolId });
       setActivePool((previous) => {
         if (!previous || idString(previous._id) !== idString(data.poolId)) return previous;
         const exists = previous.members?.some((member) => idString(member._id) === idString(data.user._id));
@@ -125,6 +171,7 @@ export default function AlertsScreen() {
       });
     });
     connection.on("pool-member-left", (data) => {
+      recordDiagnostic("info", "Pool", "A member left the emergency pool", { poolId: data?.poolId });
       setActivePool((previous) => {
         if (!previous || idString(previous._id) !== idString(data?.poolId)) return previous;
         return { ...previous, members: (previous.members || []).filter((member) => idString(member._id) !== idString(data.userId)) };
@@ -132,6 +179,7 @@ export default function AlertsScreen() {
     });
     connection.on("member-location-updated", (data) => {
       if (!data?.userId) return;
+      updateDiagnosticState({ lastMemberLocationAt: data.updatedAt || new Date().toISOString() });
       setMemberLocations((previous) => ({
         ...previous,
         [idString(data.userId)]: {
@@ -142,6 +190,10 @@ export default function AlertsScreen() {
       }));
     });
     const onPoolEnded = (data) => {
+      recordDiagnostic("warn", "Pool", "Emergency pool ended", {
+        poolId: data?.poolId,
+        status: data?.status || "ended",
+      });
       setNearbyDots([]);
       setInvitations((previous) => previous.filter((item) => idString(item.poolId) !== idString(data?.poolId)));
       setActivePool((previous) =>
@@ -154,7 +206,12 @@ export default function AlertsScreen() {
     connection.on("sos-cancelled", onPoolEnded);
     connection.on("pool-closed", onPoolEnded);
     connection.on("pool-ended", onPoolEnded);
-    connection.on("pool-error", (data) => setPoolError(data?.message || "Emergency pool connection error."));
+    connection.on("pool-error", (data) => {
+      recordDiagnostic("error", "Pool", "Server rejected pool socket action", {
+        reason: data?.message || "unknown",
+      });
+      setPoolError(data?.message || "Emergency pool connection error.");
+    });
 
     return () => {
       connection.disconnect();
@@ -165,6 +222,7 @@ export default function AlertsScreen() {
   useEffect(() => {
     let cancelled = false;
     let subscription;
+    let successfulLocationSyncs = 0;
     const syncPosition = async (position) => {
       const { latitude, longitude, accuracy } = position.coords;
       const next = {
@@ -177,21 +235,41 @@ export default function AlertsScreen() {
       setMyLocation(next);
       locationRef.current = next;
       setLocationError("");
+      const currentPool = activePoolRef.current;
+      const currentSocket = socketRef.current;
+      if (currentPool?.status === "active" && currentSocket?.connected) {
+        emitSocketEvent(currentSocket, "update-pool-location", {
+          poolId: idString(currentPool._id),
+          latitude,
+          longitude,
+          accuracy,
+        }, {
+          poolId: idString(currentPool._id),
+        });
+      }
+
+      const now = Date.now();
+      if (now - lastHttpLocationAttemptRef.current < 30000) return;
+      lastHttpLocationAttemptRef.current = now;
       try {
         const response = await api.put("/sos/location", { latitude, longitude });
-        if (typeof response.data.nearbyUsersCount === "number") setNearbyCount(response.data.nearbyUsersCount);
-        const currentPool = activePoolRef.current;
-        const currentSocket = socketRef.current;
-        if (currentPool?.status === "active" && currentSocket?.connected) {
-          currentSocket.emit("update-pool-location", {
-            poolId: idString(currentPool._id),
-            latitude,
-            longitude,
-            accuracy,
+        if (cancelled) return;
+        updateDiagnosticState({ lastLocationUpdate: next.updatedAt });
+        successfulLocationSyncs += 1;
+        if (successfulLocationSyncs === 1 || successfulLocationSyncs % 5 === 0) {
+          recordDiagnostic("success", "Location", "Location heartbeat synced with server", {
+            sample: successfulLocationSyncs,
+            accuracyM: Math.round(accuracy || 0),
           });
         }
+        if (typeof response.data.nearbyUsersCount === "number") setNearbyCount(response.data.nearbyUsersCount);
       } catch (error) {
-        if (!cancelled) setLocationError(getErrorMessage(error, "Your location could not be synced."));
+        if (!cancelled) {
+          recordDiagnostic("error", "Location", "Location heartbeat failed; live socket update was attempted independently", {
+            status: error?.response?.status || "no response",
+          });
+          setLocationError(getErrorMessage(error, "Your location could not be synced."));
+        }
       }
     };
     const startLocation = async () => {
@@ -199,11 +277,20 @@ export default function AlertsScreen() {
       if (cancelled) return;
       if (result.status !== "granted") {
         setPermission("denied");
+        updateDiagnosticState({ locationPermission: result.status });
+        recordDiagnostic("warn", "Location", "Foreground location permission not granted", {
+          status: result.status,
+        });
         setLocationError("Location access is off. Enable it to share your position with an emergency pool.");
         return;
       }
       setPermission("granted");
+      updateDiagnosticState({ locationPermission: "granted" });
+      recordDiagnostic("success", "Location", "Foreground location permission granted");
       const firstFix = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      recordDiagnostic("success", "Location", "GPS fix acquired", {
+        accuracyM: Math.round(firstFix.coords.accuracy || 0),
+      });
       await syncPosition(firstFix);
       if (cancelled) return;
       const locationSubscription = await Location.watchPositionAsync(
@@ -214,17 +301,34 @@ export default function AlertsScreen() {
         },
         syncPosition,
       );
+      recordDiagnostic("success", "Location", "Foreground location tracking started");
       if (cancelled) locationSubscription.remove();
       else subscription = locationSubscription;
     };
     startLocation().catch((error) => {
-      if (!cancelled) setLocationError(getErrorMessage(error, "Could not get your location."));
+      if (!cancelled) {
+        recordDiagnostic("error", "Location", "Could not start location tracking", {
+          code: error?.code || error?.name || "unknown",
+        });
+        setLocationError(getErrorMessage(error, "Could not get your location."));
+      }
     });
     return () => {
       cancelled = true;
       subscription?.remove();
     };
   }, [token, locationAttempt, activePool?.status]);
+
+  useEffect(() => {
+    if (!socketConnected || !socket || activePool?.status !== "active" || !activePool?._id) return;
+    emitSocketEvent(socket, "join-pool", idString(activePool._id), {
+      poolId: idString(activePool._id),
+    });
+  }, [socketConnected, socket, activePool?._id, activePool?.status]);
+
+  useEffect(() => {
+    updateDiagnosticState({ activePoolStatus: activePool?.status || "none" });
+  }, [activePool?.status]);
 
   const markerList = useMemo(() => {
     if (!activePool?.members) return [];
@@ -262,6 +366,7 @@ export default function AlertsScreen() {
     idString(user?._id || user?.id);
 
   const sendSos = async () => {
+    recordDiagnostic("info", "SOS", "SOS submission started");
     setSosLoading(true);
     setPoolError("");
     try {
@@ -279,6 +384,10 @@ export default function AlertsScreen() {
         latitude: location.latitude,
         longitude: location.longitude,
       });
+      recordDiagnostic("success", "SOS", "SOS created and invitations dispatched", {
+        poolId: response.data.poolId,
+        nearbyCount: response.data.nearbyUsersCount || 0,
+      });
       if (typeof response.data.nearbyUsersCount === "number") setNearbyCount(response.data.nearbyUsersCount);
       setNearbyDots(
         Array.isArray(response.data.nearbyUsers)
@@ -288,17 +397,47 @@ export default function AlertsScreen() {
           : [],
       );
       if (response.data.poolId) {
-        socketRef.current?.emit("join-pool", idString(response.data.poolId));
+        if (socketRef.current?.connected) {
+          emitSocketEvent(socketRef.current, "join-pool", idString(response.data.poolId), {
+            poolId: idString(response.data.poolId),
+          });
+        }
         await loadPool(response.data.poolId);
       }
       Alert.alert("SOS sent", `${response.data.nearbyUsersCount || 0} nearby helper(s) were notified.`);
     } catch (error) {
       if (error?.response?.status === 409 && error?.response?.data?.poolId) {
+        recordDiagnostic("warn", "SOS", "An active SOS already exists; restoring it", {
+          poolId: error.response.data.poolId,
+        });
         await loadPool(error.response.data.poolId);
         Alert.alert("Active SOS restored", "Your existing emergency pool is open.");
         return;
       }
+      if (!error?.response || error.response.status >= 500) {
+        try {
+          recordDiagnostic("warn", "SOS", "SOS response was uncertain; checking for a created pool");
+          const current = await api.get("/pools/active");
+          const pool = current.data.activePool;
+          const creatorId = typeof pool?.creator === "object" ? pool.creator?._id : pool?.creator;
+          if (pool?.status === "active" && idString(creatorId) === idString(user?._id || user?.id)) {
+            recordDiagnostic("success", "SOS", "Confirmed SOS pool after an uncertain request response", {
+              poolId: pool._id,
+            });
+            setActivePool(pool);
+            Alert.alert("SOS confirmed", "The server created your emergency pool. Reconnected to its current state.");
+            return;
+          }
+        } catch (reconciliationError) {
+          recordDiagnostic("warn", "SOS", "Could not verify whether SOS reached the server", {
+            status: reconciliationError?.response?.status || "no response",
+          });
+        }
+      }
       const message = getErrorMessage(error, "SOS request failed.");
+      recordDiagnostic("error", "SOS", "SOS submission failed", {
+        status: error?.response?.status || "no response",
+      });
       setPoolError(message);
       Alert.alert("Could not send SOS", message);
     } finally {
@@ -330,10 +469,17 @@ export default function AlertsScreen() {
   };
 
   const submitPoolAction = async (action) => {
+    recordDiagnostic("info", "Pool", `Submitting pool action: ${action}`, {
+      poolId: activePool?._id,
+    });
     setActionLoading(action);
     setPoolError("");
     try {
       const response = await api.post(`/pools/${activePool._id}/${action}`, {});
+      recordDiagnostic("success", "Pool", `Pool action succeeded: ${action}`, {
+        poolId: activePool._id,
+        status: response.data.status || "n/a",
+      });
       if (action === "leave") {
         setActivePool(null);
         setMemberLocations({});
@@ -342,6 +488,9 @@ export default function AlertsScreen() {
         setActivePool((previous) => previous ? { ...previous, status: response.data.status } : previous);
       }
     } catch (error) {
+      recordDiagnostic("error", "Pool", `Pool action failed: ${action}`, {
+        status: error?.response?.status || "no response",
+      });
       setPoolError(getErrorMessage(error, `Could not ${action} the emergency pool.`));
     } finally {
       setActionLoading("");
@@ -483,6 +632,9 @@ export default function AlertsScreen() {
             <Text style={styles.sosTitle}>Need immediate help?</Text>
             <Text style={styles.sosBody}>
               Send an emergency alert to nearby helpers. They can join a private pool to coordinate with you.
+            </Text>
+            <Text style={styles.permissionHint}>
+              Instant alerts require the recipient app to be online. Background push delivery, a loud ringing alarm, and voice rooms are not available yet.
             </Text>
             {loadError ? (
               <EmptyState title="Alerts could not be refreshed" message="Retry loading before creating a new emergency pool." />

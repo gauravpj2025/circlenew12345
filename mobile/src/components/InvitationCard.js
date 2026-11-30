@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import api, { getErrorMessage } from "../services/api";
+import { recordDiagnostic } from "../services/diagnostics";
+import { emitSocketEvent } from "../services/socket";
 import { colors } from "../theme";
 import { distanceMeters, formatDistance } from "../utils/geo";
 import { ErrorBanner, Panel } from "./Ui";
@@ -13,12 +15,40 @@ export default function InvitationCard({ invitation, location, socket, onAccepte
   const respond = async (accept) => {
     setBusy(true);
     setError("");
+    recordDiagnostic("info", "Invitation", `${accept ? "Accepting" : "Declining"} SOS invitation`);
     try {
       await api.post(`/pools/${invitation.poolId}/${accept ? "accept" : "reject"}`, {});
-      if (accept && socket?.connected) socket.emit("join-pool", invitation.poolId);
+      if (accept && socket?.connected) {
+        emitSocketEvent(socket, "join-pool", invitation.poolId, { poolId: invitation.poolId });
+      }
+      recordDiagnostic("success", "Invitation", `SOS invitation ${accept ? "accepted" : "declined"}`, {
+        poolId: invitation.poolId,
+      });
       if (accept) onAccepted(invitation.poolId);
       else onDismissed(invitation.poolId);
     } catch (requestError) {
+      if (accept) {
+        try {
+          const response = await api.get(`/pools/${invitation.poolId}`);
+          if (response.data.pool?._id) {
+            recordDiagnostic("success", "Invitation", "Invitation acceptance confirmed after the request response failed", {
+              poolId: invitation.poolId,
+            });
+            if (socket?.connected) {
+              emitSocketEvent(socket, "join-pool", invitation.poolId, { poolId: invitation.poolId });
+            }
+            onAccepted(invitation.poolId);
+            return;
+          }
+        } catch (reconciliationError) {
+          recordDiagnostic("warn", "Invitation", "Could not verify invitation acceptance", {
+            status: reconciliationError?.response?.status || "no response",
+          });
+        }
+      }
+      recordDiagnostic("error", "Invitation", `Could not ${accept ? "accept" : "decline"} SOS invitation`, {
+        status: requestError?.response?.status || "no response",
+      });
       setError(getErrorMessage(requestError, `Could not ${accept ? "join" : "decline"} this invitation.`));
     } finally {
       setBusy(false);
