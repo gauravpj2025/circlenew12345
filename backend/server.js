@@ -9,6 +9,10 @@ const { Server } = require("socket.io");
 const poolRoutes = require("./routes/poolRoutes");
 const connectDb = require("./config/db");
 const { savePoolMessage } = require("./services/poolMessageService");
+const {
+    joinEmergencyChat,
+    leaveEmergencyChat
+} = require("./services/poolChatService");
 
 const authRoutes = require("./routes/authRoutes");
 const sosRoutes = require("./routes/sosRoutes");
@@ -91,6 +95,13 @@ io.on("connection", (socket) => {
         const { poolId, clientTempId } = data || {};
         const startedAt = Date.now();
         try {
+            if (typeof poolId === "string" && !socket.rooms.has(poolId)) {
+                const error = new Error("Join the emergency chat before sending messages");
+                error.code = "CHAT_NOT_JOINED";
+                error.status = 403;
+                throw error;
+            }
+
             const result = await savePoolMessage({
                 poolId,
                 text: data?.text,
@@ -173,40 +184,78 @@ io.on("connection", (socket) => {
         }
     });
 
-    // JOIN EMERGENCY POOL ROOM
-    // Called after the HTTP accept is done — just adds socket to the room
-    socket.on("join-pool", async (poolId) => {
+    const joinChat = async (data, acknowledge, responseEvent, errorEvent) => {
+        const poolId = typeof data === "string" ? data : data?.poolId;
         try {
-            if (typeof poolId !== "string") return;
-
-            // FIX: lean + idMatch
-            const pool = await Pool.findById(poolId).lean();
-            if (!pool || pool.status !== "active") {
-                socket.emit("pool-error", { message: "Pool not found or no longer active" });
-                return;
-            }
-
-            if (!pool.members.some((m) => idMatch(m, socket.userId))) {
-                socket.emit("pool-error", { message: "You are not a member of this pool" });
-                return;
-            }
-
-            socket.join(poolId);
+            await joinEmergencyChat({ poolId, userId: socket.userId, socket });
+            const joined = {
+                poolId,
+                message: "Joined emergency chat"
+            };
             console.info(JSON.stringify({
-                event: "pool_room_joined",
+                event: "emergency_chat_joined",
                 poolId,
                 userId: socket.userId,
                 socketId: socket.id,
                 at: new Date().toISOString()
             }));
-
-            socket.emit("pool-joined", { poolId, message: "Successfully joined emergency pool" });
-
+            socket.emit(responseEvent, joined);
+            if (typeof acknowledge === "function") {
+                acknowledge({ ok: true, poolId });
+            }
         } catch (error) {
-            console.error("Join pool error:", error);
-            socket.emit("pool-error", { message: "Failed to join pool" });
+            const failure = {
+                poolId,
+                code: error.code || "CHAT_JOIN_FAILED",
+                message: error.status ? error.message : "Could not join emergency chat"
+            };
+            socket.emit(errorEvent, failure);
+            if (typeof acknowledge === "function") {
+                acknowledge({ ok: false, error: failure });
+            }
         }
-    });
+    };
+
+    socket.on("join-emergency-chat", (data, acknowledge) =>
+        joinChat(data, acknowledge, "emergency-chat-joined", "emergency-chat-error")
+    );
+    socket.on("join-pool", (data, acknowledge) =>
+        joinChat(data, acknowledge, "pool-joined", "pool-error")
+    );
+
+    const leaveChat = async (data, acknowledge) => {
+        const poolId = typeof data === "string" ? data : data?.poolId;
+        try {
+            await leaveEmergencyChat({ poolId, userId: socket.userId, socket });
+            const left = {
+                poolId,
+                message: "You left emergency chat. You can rejoin while the SOS is active."
+            };
+            console.info(JSON.stringify({
+                event: "emergency_chat_left",
+                poolId,
+                userId: socket.userId,
+                socketId: socket.id,
+                at: new Date().toISOString()
+            }));
+            socket.emit("emergency-chat-left", left);
+            if (typeof acknowledge === "function") {
+                acknowledge({ ok: true, poolId });
+            }
+        } catch (error) {
+            const failure = {
+                poolId,
+                code: error.code || "CHAT_LEAVE_FAILED",
+                message: error.status ? error.message : "Could not leave emergency chat"
+            };
+            socket.emit("emergency-chat-error", failure);
+            if (typeof acknowledge === "function") {
+                acknowledge({ ok: false, error: failure });
+            }
+        }
+    };
+
+    socket.on("leave-emergency-chat", leaveChat);
 
     socket.on("disconnect", (reason) => {
         console.info(JSON.stringify({

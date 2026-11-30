@@ -3,6 +3,7 @@ const Message = require("../models/Message");
 const Pool = require("../models/Pool");
 const User = require("../models/User");
 const auth = require("../middleware/auth");
+const { publishEmergencyEnded } = require("../services/poolChatService");
 
 const router = express.Router();
 
@@ -44,22 +45,13 @@ async function handlePoolEnd(req, res, newStatus, eventName, successMessage) {
                 message: successMessage
             };
 
-            io.to(idStr(pool._id)).emit(eventName, payload);
-            io.to(idStr(pool._id)).emit("pool-ended", payload);
-
-            pool.invitations.forEach((inv) => {
-                if (inv.status === "pending") {
-                    io.to(idStr(inv.user)).emit("pool-ended", payload);
-                }
-            });
-
-            io.in(idStr(pool._id)).socketsLeave(idStr(pool._id));
+            await publishEmergencyEnded(io, pool, payload, eventName);
         }
 
         res.json({ message: successMessage, poolId: pool._id, status: newStatus });
     } catch (error) {
-        console.error(`Pool ${newStatus} error:`, error);
-        res.status(500).json({ message: `Failed to ${newStatus} pool` });
+        console.error(`Emergency ${newStatus} error:`, error);
+        res.status(500).json({ message: `Failed to ${newStatus} emergency` });
     }
 }
 
@@ -215,7 +207,8 @@ router.post("/:poolId/reject", auth, async (req, res) => {
 
 /**
  * POST /api/pools/:poolId/leave
- * Non-creator members can leave an active pool.
+ * Permanently leaves the emergency response team. Use the socket chat-leave
+ * event to leave only the live chat while remaining a team member.
  */
 router.post("/:poolId/leave", auth, async (req, res) => {
     try {
@@ -230,7 +223,7 @@ router.post("/:poolId/leave", auth, async (req, res) => {
 
         if (idStr(pool.creator) === userId) {
             return res.status(400).json({
-                message: "SOS creator cannot leave — resolve, cancel, or close the pool instead."
+                message: "The SOS creator cannot leave the response team. Resolve or cancel the SOS instead."
             });
         }
 
@@ -249,22 +242,26 @@ router.post("/:poolId/leave", auth, async (req, res) => {
             });
         }
 
-        res.json({ message: "Left emergency pool", poolId: pool._id });
+        res.json({ message: "You left the emergency response team", poolId: pool._id });
     } catch (error) {
         console.error("Leave pool error:", error);
-        res.status(500).json({ message: "Failed to leave pool" });
+        res.status(500).json({ message: "Failed to leave emergency response team" });
     }
 });
 
-// Pool end actions (creator only)
+// SOS lifecycle actions (creator only). Ending an SOS closes its live chat.
 router.post("/:poolId/resolve", auth, (req, res) =>
-    handlePoolEnd(req, res, "resolved", "sos-resolved", "Emergency marked as resolved")
+    handlePoolEnd(req, res, "resolved", "sos-resolved", "Emergency resolved. The emergency chat is closed.")
 );
 router.post("/:poolId/cancel", auth, (req, res) =>
-    handlePoolEnd(req, res, "cancelled", "sos-cancelled", "SOS emergency was cancelled")
+    handlePoolEnd(req, res, "cancelled", "sos-cancelled", "SOS cancelled. The emergency chat is closed.")
 );
+router.post("/:poolId/end", auth, (req, res) =>
+    handlePoolEnd(req, res, "closed", "pool-closed", "Emergency ended. The emergency chat is closed.")
+);
+// Keep the old URL working for already-installed clients.
 router.post("/:poolId/close", auth, (req, res) =>
-    handlePoolEnd(req, res, "closed", "pool-closed", "Emergency pool was closed")
+    handlePoolEnd(req, res, "closed", "pool-closed", "Emergency ended. The emergency chat is closed.")
 );
 
 /**
