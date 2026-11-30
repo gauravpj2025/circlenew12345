@@ -65,7 +65,12 @@ api.interceptors.response.use(
     const transientFailure = !error?.response ||
       [408, 425, 429, 500, 502, 503, 504].includes(status);
     const retryCount = config?._safeRetryCount || 0;
-    if (isSafeGet && transientFailure && retryCount < MAX_SAFE_GET_RETRIES) {
+    if (
+      isSafeGet &&
+      !config.skipSafeRetries &&
+      transientFailure &&
+      retryCount < MAX_SAFE_GET_RETRIES
+    ) {
       config._safeRetryCount = retryCount + 1;
       recordDiagnostic("warn", "API", `Retrying GET ${endpointPath(config)}`, {
         attempt: config._safeRetryCount,
