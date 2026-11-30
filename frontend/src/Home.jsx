@@ -531,6 +531,11 @@ function Home() {
                     </div>
                 </div>
                 <div className="topbar-actions">
+                    {currentUser?.role === "moderator" && (
+                        <button type="button" className="btn btn-ghost" onClick={() => navigate("/admin")}>
+                            Moderator console
+                        </button>
+                    )}
                     <span className={`conn-pill ${socketConnected ? "conn-online" : "conn-offline"}`}>
                         {socketConnected
                             ? "● Live"
