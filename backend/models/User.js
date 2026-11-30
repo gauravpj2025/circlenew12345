@@ -37,6 +37,13 @@ const userSchema = new mongoose.Schema({
     availableForSOS: {
         type: Boolean,
         default: true
+    },
+
+    role: {
+        type: String,
+        enum: ["member", "moderator"],
+        default: "member",
+        required: true
     }
 
 }, { timestamps: true });

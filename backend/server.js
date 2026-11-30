@@ -11,6 +11,7 @@ const connectDb = require("./config/db");
 
 const authRoutes = require("./routes/authRoutes");
 const sosRoutes = require("./routes/sosRoutes");
+const zoneRoutes = require("./routes/zoneRoutes");
 
 const app = express();
 const server = http.createServer(app);
@@ -32,6 +33,7 @@ app.get("/", (req, res) => {
 app.use("/api/auth", authRoutes);
 app.use("/api/sos", sosRoutes);
 app.use("/api/pools", poolRoutes);
+app.use("/api/zones", zoneRoutes);
 
 // SOCKET AUTHENTICATION
 io.use((socket, next) => {

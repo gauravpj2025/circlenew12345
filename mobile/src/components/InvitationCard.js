@@ -1,0 +1,77 @@
+import { useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import api, { getErrorMessage } from "../services/api";
+import { colors } from "../theme";
+import { distanceMeters, formatDistance } from "../utils/geo";
+import { ErrorBanner, Panel } from "./Ui";
+
+export default function InvitationCard({ invitation, location, socket, onAccepted, onDismissed }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const distance = distanceMeters(location, invitation.senderLocation);
+
+  const respond = async (accept) => {
+    setBusy(true);
+    setError("");
+    try {
+      await api.post(`/pools/${invitation.poolId}/${accept ? "accept" : "reject"}`, {});
+      if (accept && socket?.connected) socket.emit("join-pool", invitation.poolId);
+      if (accept) onAccepted(invitation.poolId);
+      else onDismissed(invitation.poolId);
+    } catch (requestError) {
+      setError(getErrorMessage(requestError, `Could not ${accept ? "join" : "decline"} this invitation.`));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Panel style={styles.card}>
+      <View style={styles.top}>
+        <View style={styles.avatar}>
+          <Text style={styles.avatarText}>{(invitation.senderName || "?").slice(0, 1).toUpperCase()}</Text>
+        </View>
+        <View style={styles.copy}>
+          <Text style={styles.name}>{invitation.senderName || "Nearby user"} needs help</Text>
+          <Text style={styles.meta}>
+            {distance == null ? "Location unknown" : `${formatDistance(distance)} away`}
+            {invitation.createdAt ? `  ·  ${new Date(invitation.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+          </Text>
+        </View>
+      </View>
+      <Text style={styles.description}>
+        Join their private emergency pool to coordinate support and share live locations.
+      </Text>
+      <ErrorBanner message={error} />
+      <View style={styles.actions}>
+        <Pressable
+          disabled={busy}
+          onPress={() => respond(true)}
+          style={({ pressed }) => [styles.accept, (busy || pressed) && styles.dim]}
+        >
+          <Text style={styles.acceptText}>{busy ? "Please wait…" : "Join pool"}</Text>
+        </Pressable>
+        <Pressable disabled={busy} onPress={() => respond(false)} style={styles.decline}>
+          <Text style={styles.declineText}>Decline</Text>
+        </Pressable>
+      </View>
+    </Panel>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: { borderColor: "#F1D2D5" },
+  top: { flexDirection: "row", alignItems: "center" },
+  avatar: { width: 42, height: 42, borderRadius: 21, alignItems: "center", justifyContent: "center", backgroundColor: colors.dangerSoft, marginRight: 11 },
+  avatarText: { color: colors.danger, fontWeight: "800", fontSize: 16 },
+  copy: { flex: 1 },
+  name: { color: colors.ink, fontSize: 15, fontWeight: "800" },
+  meta: { color: colors.muted, fontSize: 12, marginTop: 3 },
+  description: { color: colors.muted, fontSize: 13, lineHeight: 19, marginVertical: 13 },
+  actions: { flexDirection: "row" },
+  accept: { flex: 1, height: 44, alignItems: "center", justifyContent: "center", backgroundColor: colors.success, borderRadius: 11, marginRight: 8 },
+  acceptText: { color: "#fff", fontWeight: "700" },
+  decline: { height: 44, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: colors.border, paddingHorizontal: 15, borderRadius: 11 },
+  declineText: { color: colors.ink, fontWeight: "700" },
+  dim: { opacity: 0.65 },
+});
