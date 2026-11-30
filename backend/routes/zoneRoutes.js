@@ -4,6 +4,7 @@ const ZoneReview = require("../models/ZoneReview");
 const auth = require("../middleware/auth");
 const requireModerator = require("../middleware/requireModerator");
 const { parseModeration, parseReport, parseReview, parseViewport } = require("../utils/zoneValidation");
+const { getAggregatedZones } = require("../services/zoneAggregation");
 
 const router = express.Router();
 const populateReview = (query) =>
@@ -17,21 +18,27 @@ router.get("/reviews", auth, async (req, res) => {
 
     try {
         const { west, south, east, north, limit } = viewport.value;
-        const reviews = await ZoneReview.find({
-            moderationStatus: "published",
-            location: {
-                $geoWithin: {
-                    $box: [[west, south], [east, north]]
+        const [reviews, zones] = await Promise.all([
+            ZoneReview.find({
+                moderationStatus: "published",
+                location: {
+                    $geoWithin: {
+                        $box: [[west, south], [east, north]]
+                    }
                 }
-            }
-        })
-            .select("_id location areaLabel classification description contributor createdAt")
-            .populate("contributor", "_id name")
-            .sort({ createdAt: -1 })
-            .limit(limit)
-            .lean();
+            })
+                .select("_id location areaLabel classification description contributor createdAt")
+                .populate("contributor", "_id name")
+                .sort({ createdAt: -1 })
+                .limit(limit)
+                .lean(),
+            getAggregatedZones({
+                bounds: { west, south, east, north },
+                limit
+            })
+        ]);
 
-        return res.json({ reviews });
+        return res.json({ reviews, zones });
     } catch (error) {
         console.error("Zone review query error:", error);
         return res.status(500).json({ message: "Could not load zone reviews" });
