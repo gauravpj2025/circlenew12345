@@ -106,11 +106,19 @@ test("ending an emergency removes chat sockets and notifies all members and pend
             };
         },
         to(room) {
-            return {
+            const rooms = new Set([room]);
+            const target = {
+                to(nextRoom) {
+                    rooms.add(nextRoom);
+                    return target;
+                },
                 emit(eventName, payload) {
-                    events.push({ room, eventName, payload });
+                    for (const targetRoom of rooms) {
+                        events.push({ room: targetRoom, eventName, payload });
+                    }
                 }
             };
+            return target;
         }
     };
     const pool = {
@@ -128,9 +136,9 @@ test("ending an emergency removes chat sockets and notifies all members and pend
     assert.deepEqual(removedRooms, [[poolId, poolId]]);
     assert.deepEqual(
         [...new Set(events.map((event) => event.room))].sort(),
-        [invitedId, memberId].sort()
+        [poolId, invitedId, memberId].sort()
     );
-    assert.equal(events.length, 6);
+    assert.equal(events.length, 9);
     assert.deepEqual(
         [...new Set(events.map((event) => event.eventName))].sort(),
         ["emergency-ended", "pool-ended", "sos-resolved"].sort()

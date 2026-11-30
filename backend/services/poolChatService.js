@@ -66,8 +66,6 @@ async function leaveEmergencyChat(
 
 async function publishEmergencyEnded(io, pool, payload, eventName) {
     const poolId = idString(pool._id);
-    await io.in(poolId).socketsLeave(poolId);
-
     const recipients = new Set((pool.members || []).map(idString).filter(Boolean));
     for (const invitation of pool.invitations || []) {
         if (invitation.status === "pending") {
@@ -76,10 +74,20 @@ async function publishEmergencyEnded(io, pool, payload, eventName) {
         }
     }
 
-    for (const userId of recipients) {
-        io.to(userId).emit(eventName, payload);
-        io.to(userId).emit("emergency-ended", payload);
-        io.to(userId).emit("pool-ended", payload);
+    const emitToEmergencyRooms = (name) => {
+        let target = io.to(poolId);
+        for (const userId of recipients) {
+            target = target.to(userId);
+        }
+        target.emit(name, payload);
+    };
+
+    emitToEmergencyRooms(eventName);
+    emitToEmergencyRooms("emergency-ended");
+    emitToEmergencyRooms("pool-ended");
+
+    if (poolId) {
+        await io.in(poolId).socketsLeave(poolId);
     }
 }
 
