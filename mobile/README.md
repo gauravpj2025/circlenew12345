@@ -55,8 +55,12 @@ Authentication calls `POST /api/auth/register`, `POST /api/auth/login`, and
 existing `/api/pools` routes and Socket.IO event contract.
 
 - `GET /api/zones/reviews?west=&south=&east=&north=&limit=` returns published
-  reports in the requested map bounds (maximum 100).
-- Authenticated `POST /api/zones/reviews` creates a timestamped community report.
+  reports and radius-based community zones in the requested map bounds (maximum
+  100), with `capabilities.radiusZones` and
+  `capabilities.singleReportZones` indicating server support. A published
+  report can independently create a zone.
+- Authenticated `POST /api/zones/reviews` creates a timestamped community report
+  with `radiusMeters` set to 100, 250, 500, 1000, or 2000.
 - Authenticated `POST /api/zones/reviews/:reviewId/reports` flags a report for
   moderation; the same user cannot report the same review twice.
 - Moderator-only `GET /api/zones/moderation/reports` and
@@ -64,8 +68,17 @@ existing `/api/pools` routes and Socket.IO event contract.
   and allow publishing or hiding a report.
 
 Classification is an attributed, timestamped community opinion, not verified
-ground truth. Conflicting reviews should remain visible rather than being
-silently collapsed into one safety score.
+ground truth. Each circle is bounded to 2 km, and conflicting or overlapping
+reports remain visible rather than being silently collapsed into one safety
+score.
+
+Demo data is not seeded from the user-facing map. Operators can add eight
+clearly labeled, fictional JECRC University/Jagatpura sample reports from the
+backend directory with
+`DEMO_CONTRIBUTOR_ID=<existing-user-id> npm run seed:jecrc-demo -- --confirm-write`.
+The script uses `MONGODB_URI` from the backend environment, refuses a partial
+or duplicate seed, and writes published demo reports. Hide them in moderator
+tools when testing is complete.
 
 The backend adds `role: "member" | "moderator"` to users. New and existing
 accounts remain members by default; an operator must promote trusted accounts

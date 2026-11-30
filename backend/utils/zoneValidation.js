@@ -1,4 +1,5 @@
 const classifications = new Set(["RED", "YELLOW", "GREEN"]);
+const allowedRadii = new Set([100, 250, 500, 1000, 2000]);
 
 function parseNumber(value) {
     if (typeof value !== "string" || value.trim() === "") return null;
@@ -35,6 +36,7 @@ function parseReview(body) {
         typeof body?.classification === "string" ? body.classification.trim().toUpperCase() : "";
     const description = typeof body?.description === "string" ? body.description.trim() : "";
     const areaLabel = typeof body?.areaLabel === "string" ? body.areaLabel.trim() : "";
+    const radiusMeters = body?.radiusMeters === undefined ? 1000 : body.radiusMeters;
 
     if (body?.areaLabel !== undefined && typeof body.areaLabel !== "string") {
         return { error: "Area label must be text" };
@@ -50,6 +52,9 @@ function parseReview(body) {
     if (!classifications.has(classification)) {
         return { error: "Classification must be RED, YELLOW, or GREEN" };
     }
+    if (!allowedRadii.has(radiusMeters)) {
+        return { error: "Radius must be one of 100, 250, 500, 1000, or 2000 meters" };
+    }
     if (!description || description.length > 1000) {
         return { error: "Description is required and must be 1000 characters or fewer" };
     }
@@ -61,6 +66,7 @@ function parseReview(body) {
         value: {
             location: { type: "Point", coordinates: [longitude, latitude] },
             classification,
+            radiusMeters,
             description,
             areaLabel
         }

@@ -228,6 +228,9 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
         style={styles.messages}
         contentContainerStyle={styles.messageContent}
         keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled
+        directionalLockEnabled
+        onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
       >
         {loading ? (
           <ActivityIndicator color={colors.primary} />
@@ -285,7 +288,7 @@ const styles = StyleSheet.create({
   panel: { padding: 14 },
   heading: { color: colors.ink, fontSize: 17, fontWeight: "800" },
   subheading: { color: colors.muted, fontSize: 12, marginTop: 4, marginBottom: 12 },
-  messages: { maxHeight: 300, minHeight: 110, backgroundColor: "#F4F7F6", borderRadius: 12 },
+  messages: { height: 280, backgroundColor: "#F4F7F6", borderRadius: 12 },
   messageContent: { padding: 10, flexGrow: 1, justifyContent: "flex-end" },
   empty: { textAlign: "center", color: colors.muted, fontSize: 13, lineHeight: 19, padding: 16 },
   row: { flexDirection: "row", justifyContent: "flex-start", marginVertical: 4 },

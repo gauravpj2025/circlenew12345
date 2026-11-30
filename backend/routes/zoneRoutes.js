@@ -27,7 +27,7 @@ router.get("/reviews", auth, async (req, res) => {
                     }
                 }
             })
-                .select("_id location areaLabel classification description contributor createdAt")
+                .select("_id location areaLabel classification radiusMeters description contributor createdAt")
                 .populate("contributor", "_id name")
                 .sort({ createdAt: -1 })
                 .limit(limit)
@@ -38,7 +38,14 @@ router.get("/reviews", auth, async (req, res) => {
             })
         ]);
 
-        return res.json({ reviews, zones });
+        return res.json({
+            reviews,
+            zones,
+            capabilities: {
+                radiusZones: true,
+                singleReportZones: true
+            }
+        });
     } catch (error) {
         console.error("Zone review query error:", error);
         return res.status(500).json({ message: "Could not load zone reviews" });

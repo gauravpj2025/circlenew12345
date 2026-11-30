@@ -1,12 +1,18 @@
 const ZoneReview = require("../models/ZoneReview");
 
-const ZONE_RADIUS_METERS = 1000;
-const MIN_CONTRIBUTORS = 100;
+const DEFAULT_RADIUS_METERS = 1000;
+const MAX_RADIUS_METERS = 2000;
 const EARTH_RADIUS_METERS = 6371008.8;
 
 function coordinatesOf(review) {
     const coordinates = review.location?.coordinates;
     return Array.isArray(coordinates) && coordinates.length === 2 ? coordinates : null;
+}
+
+function radiusOf(review) {
+    return Number.isFinite(review.radiusMeters)
+        ? review.radiusMeters
+        : DEFAULT_RADIUS_METERS;
 }
 
 function contributorIdOf(review) {
@@ -28,11 +34,11 @@ function distanceMeters(first, second) {
 }
 
 function expandViewport(bounds) {
-    const latitudePadding = ZONE_RADIUS_METERS / 111320;
+    const latitudePadding = MAX_RADIUS_METERS / 111320;
     const highestLatitude = Math.max(Math.abs(bounds.south), Math.abs(bounds.north));
     const longitudePadding = highestLatitude >= 89.9
         ? 180
-        : ZONE_RADIUS_METERS / (111320 * Math.cos(highestLatitude * Math.PI / 180));
+        : MAX_RADIUS_METERS / (111320 * Math.cos(highestLatitude * Math.PI / 180));
 
     return {
         west: Math.max(-180, bounds.west - longitudePadding),
@@ -42,10 +48,10 @@ function expandViewport(bounds) {
     };
 }
 
-function circleIntersectsViewport(center, bounds) {
+function circleIntersectsViewport(center, radiusMeters, bounds) {
     const nearestLongitude = Math.max(bounds.west, Math.min(bounds.east, center[0]));
     const nearestLatitude = Math.max(bounds.south, Math.min(bounds.north, center[1]));
-    return distanceMeters(center, [nearestLongitude, nearestLatitude]) <= ZONE_RADIUS_METERS;
+    return distanceMeters(center, [nearestLongitude, nearestLatitude]) <= radiusMeters;
 }
 
 function buildQualifyingZone(anchor, nearbyReviews) {
@@ -55,12 +61,11 @@ function buildQualifyingZone(anchor, nearbyReviews) {
     const latestReviewByContributor = new Map();
     for (const review of nearbyReviews) {
         const contributorId = contributorIdOf(review);
-        if (contributorId && !latestReviewByContributor.has(contributorId)) {
-            latestReviewByContributor.set(contributorId, review);
+        const key = contributorId || review._id?.toString();
+        if (key && !latestReviewByContributor.has(key)) {
+            latestReviewByContributor.set(key, review);
         }
     }
-
-    if (latestReviewByContributor.size < MIN_CONTRIBUTORS) return null;
 
     const reports = [...latestReviewByContributor.values()].map((review) => ({
         _id: review._id,
@@ -75,33 +80,11 @@ function buildQualifyingZone(anchor, nearbyReviews) {
         classification: anchor.classification,
         status: "community-reported",
         center: { longitude: center[0], latitude: center[1] },
-        radiusMeters: ZONE_RADIUS_METERS,
+        radiusMeters: radiusOf(anchor),
         contributorCount: latestReviewByContributor.size,
         reportCount: nearbyReviews.length,
         reports
     };
-}
-
-function removeDuplicateZones(zones) {
-    const ordered = [...zones].sort((first, second) =>
-        second.contributorCount - first.contributorCount ||
-        new Date(second.reports[0]?.createdAt || 0) - new Date(first.reports[0]?.createdAt || 0)
-    );
-    const selected = [];
-
-    for (const zone of ordered) {
-        const center = [zone.center.longitude, zone.center.latitude];
-        const overlapsSameClassification = selected.some((existing) =>
-            existing.classification === zone.classification &&
-            distanceMeters(
-                center,
-                [existing.center.longitude, existing.center.latitude]
-            ) <= ZONE_RADIUS_METERS
-        );
-        if (!overlapsSameClassification) selected.push(zone);
-    }
-
-    return selected;
 }
 
 async function getAggregatedZones(
@@ -120,7 +103,7 @@ async function getAggregatedZones(
             }
         }
     })
-        .select("_id location classification createdAt")
+        .select("_id location classification radiusMeters createdAt")
         .sort({ createdAt: -1 })
         .limit(limit)
         .lean();
@@ -145,41 +128,41 @@ async function getAggregatedZones(
                     $geoWithin: {
                         $centerSphere: [
                             [longitude, latitude],
-                            ZONE_RADIUS_METERS / EARTH_RADIUS_METERS
+                            radiusOf(anchor) / EARTH_RADIUS_METERS
                         ]
                     }
                 }
             };
         })
     })
-        .select("_id areaLabel classification description contributor createdAt location")
+        .select("_id areaLabel classification radiusMeters description contributor createdAt location")
         .populate("contributor", "_id name")
         .sort({ createdAt: -1 })
         .lean();
 
-    const qualifyingZones = candidates.map((anchor) => {
-        const center = coordinatesOf(anchor);
-        const reportsInZone = nearbyReviews.filter((review) => {
-            const coordinates = coordinatesOf(review);
-            return review.classification === anchor.classification &&
-                coordinates &&
-                distanceMeters(center, coordinates) <= ZONE_RADIUS_METERS;
-        });
-        return buildQualifyingZone(anchor, reportsInZone);
-    });
-
-    const zonesInViewport = qualifyingZones.filter(Boolean).filter((zone) =>
-        circleIntersectsViewport(
-            [zone.center.longitude, zone.center.latitude],
-            bounds
-        )
-    );
-    return removeDuplicateZones(zonesInViewport);
+    return candidates
+        .map((anchor) => {
+            const center = coordinatesOf(anchor);
+            const reportsInZone = nearbyReviews.filter((review) => {
+                const coordinates = coordinatesOf(review);
+                return review.classification === anchor.classification &&
+                    coordinates &&
+                    distanceMeters(center, coordinates) <= radiusOf(anchor);
+            });
+            return buildQualifyingZone(anchor, reportsInZone);
+        })
+        .filter(Boolean)
+        .filter((zone) =>
+            circleIntersectsViewport(
+                [zone.center.longitude, zone.center.latitude],
+                zone.radiusMeters,
+                bounds
+            )
+        );
 }
 
 module.exports = {
     buildQualifyingZone,
     distanceMeters,
-    getAggregatedZones,
-    removeDuplicateZones
+    getAggregatedZones
 };

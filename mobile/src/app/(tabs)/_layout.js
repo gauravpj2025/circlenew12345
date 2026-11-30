@@ -6,7 +6,6 @@ const icons = {
   alerts: "notifications-outline",
   zones: "map-outline",
   marketplace: "storefront-outline",
-  diagnostics: "analytics-outline",
 };
 
 export default function TabLayout() {
@@ -24,7 +23,7 @@ export default function TabLayout() {
       <Tabs.Screen name="alerts" options={{ title: "Alerts" }} />
       <Tabs.Screen name="zones" options={{ title: "Zone Mapping" }} />
       <Tabs.Screen name="marketplace" options={{ title: "Marketplace" }} />
-      <Tabs.Screen name="diagnostics" options={{ title: "Diagnostics" }} />
+      <Tabs.Screen name="diagnostics" options={{ href: null }} />
     </Tabs>
   );
 }

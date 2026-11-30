@@ -28,9 +28,24 @@ test("parseReview validates classification, text length, and coordinate order", 
     assert.deepEqual(parsed.value, {
         location: { type: "Point", coordinates: [-0.12, 51.5] },
         classification: "RED",
+        radiusMeters: 1000,
         description: "Street lighting is out",
         areaLabel: "High Street"
     });
+    assert.equal(parseReview({
+        latitude: 0,
+        longitude: 0,
+        classification: "GREEN",
+        radiusMeters: 250,
+        description: "Clear path"
+    }).value.radiusMeters, 250);
+    assert.match(parseReview({
+        latitude: 0,
+        longitude: 0,
+        classification: "GREEN",
+        radiusMeters: 50000,
+        description: "Concern"
+    }).error, /Radius/);
     assert.match(parseReview({
         latitude: 91,
         longitude: 0,

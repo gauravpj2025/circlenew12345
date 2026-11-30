@@ -43,13 +43,10 @@ export default function PoolMembersPanel({
       {active ? (
         <View style={styles.actions}>
           {isCreator ? (
-            <>
-              <PrimaryButton title="Resolve emergency" onPress={() => onAction("resolve")} loading={actionLoading === "resolve"} disabled={Boolean(actionLoading)} />
-              <View style={styles.actionSpacer} />
-              <PrimaryButton title="Cancel SOS" onPress={() => onAction("cancel")} loading={actionLoading === "cancel"} disabled={Boolean(actionLoading)} tone="danger" />
-              <View style={styles.actionSpacer} />
-              <PrimaryButton title="Close pool" onPress={() => onAction("close")} loading={actionLoading === "close"} disabled={Boolean(actionLoading)} />
-            </>
+            <View>
+              <PrimaryButton title="Resolve SOS" onPress={() => onAction("resolve")} loading={actionLoading === "resolve"} disabled={Boolean(actionLoading)} />
+              <Text style={styles.resolveHint}>Resolving ends the emergency chat for everyone.</Text>
+            </View>
           ) : (
             <PrimaryButton title="Leave pool" onPress={() => onAction("leave")} loading={actionLoading === "leave"} disabled={Boolean(actionLoading)} tone="danger" />
           )}
@@ -117,7 +114,7 @@ const styles = StyleSheet.create({
   activeText: { color: colors.success },
   endedText: { color: colors.muted },
   actions: { marginTop: 14 },
-  actionSpacer: { height: 8 },
+  resolveHint: { color: colors.muted, fontSize: 10, textAlign: "center", marginTop: 7 },
   sectionTitle: { color: colors.ink, fontSize: 13, fontWeight: "800", marginTop: 20, marginBottom: 8 },
   member: { flexDirection: "row", alignItems: "center", minHeight: 34 },
   memberDot: { height: 8, width: 8, borderRadius: 4, marginRight: 9 },

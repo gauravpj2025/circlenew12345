@@ -35,6 +35,13 @@ const zoneReviewSchema = new mongoose.Schema(
             enum: ["RED", "YELLOW", "GREEN"],
             required: true
         },
+        radiusMeters: {
+            type: Number,
+            min: 100,
+            max: 2000,
+            default: 1000,
+            required: true
+        },
         description: {
             type: String,
             required: true,

@@ -3,6 +3,10 @@ import {
   AppState,
   ActivityIndicator,
   Alert,
+  Keyboard,
+  Linking,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -16,7 +20,7 @@ import api, { getErrorMessage } from "../services/api";
 import { recordDiagnostic, updateDiagnosticState } from "../services/diagnostics";
 import { connectSocket, emitSocketEvent } from "../services/socket";
 import { colors } from "../theme";
-import { EmptyState, ErrorBanner, Panel, PrimaryButton, ScreenTitle } from "../components/Ui";
+import { ErrorBanner, Panel, PrimaryButton } from "../components/Ui";
 import InvitationCard from "../components/InvitationCard";
 import PoolChat from "../components/PoolChat";
 import PoolMap from "../components/PoolMap";
@@ -39,11 +43,14 @@ export default function AlertsScreen() {
   const [loadError, setLoadError] = useState("");
   const [poolError, setPoolError] = useState("");
   const [logoutError, setLogoutError] = useState("");
+  const [sosFeedback, setSosFeedback] = useState("");
   const [loading, setLoading] = useState(true);
   const [sosLoading, setSosLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState("");
   const [locationAttempt, setLocationAttempt] = useState(0);
   const activePoolRef = useRef(null);
+  const pageScrollRef = useRef(null);
+  const resolvedPoolsRef = useRef(new Set());
   const socketRef = useRef(null);
   const locationRef = useRef(null);
   const lastHttpLocationAttemptRef = useRef(0);
@@ -65,7 +72,10 @@ export default function AlertsScreen() {
   const refreshPools = useCallback(async () => {
     try {
       const response = await api.get("/pools/active");
-      const pool = response.data.activePool || null;
+      const receivedPool = response.data.activePool || null;
+      const pool = receivedPool && resolvedPoolsRef.current.has(idString(receivedPool._id))
+        ? null
+        : receivedPool;
       setActivePool(pool);
       setInvitations(response.data.pendingInvitations || []);
       setLoadError("");
@@ -107,6 +117,18 @@ export default function AlertsScreen() {
       subscription.remove();
     };
   }, [refreshPools]);
+
+  useEffect(() => {
+    let scrollTimer;
+    const subscription = Keyboard.addListener("keyboardDidShow", () => {
+      clearTimeout(scrollTimer);
+      scrollTimer = setTimeout(() => pageScrollRef.current?.scrollToEnd({ animated: true }), 100);
+    });
+    return () => {
+      subscription.remove();
+      clearTimeout(scrollTimer);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -380,6 +402,27 @@ export default function AlertsScreen() {
       };
     });
   }, [activePool, memberLocations, myLocation, user]);
+  const mapNearbyDots = useMemo(() => {
+    const pendingInviteeIds = new Set(
+      (activePool?.invitations || [])
+        .filter((invitation) => invitation.status === "pending")
+        .map((invitation) => idString(
+          typeof invitation.user === "object" ? invitation.user?._id : invitation.user,
+        )),
+    );
+    return nearbyDots.map((person) => ({
+      ...person,
+      isNearby: true,
+      isRinging: pendingInviteeIds.has(idString(person._id || person.id)),
+    }));
+  }, [activePool?.invitations, nearbyDots]);
+  const ringingPhonesCount = (activePool?.invitations || []).filter(
+    (invitation) => invitation.status === "pending",
+  ).length;
+  const sosMarker = markerList.find((member) => member.isCreator);
+  const sosLocation = sosMarker && Number.isFinite(sosMarker.latitude) && Number.isFinite(sosMarker.longitude)
+    ? sosMarker
+    : activePool?.sosLocation;
   const isPoolCreator = activePool &&
     idString(typeof activePool.creator === "object" ? activePool.creator?._id : activePool.creator) ===
     idString(user?._id || user?.id);
@@ -407,6 +450,7 @@ export default function AlertsScreen() {
         poolId: response.data.poolId,
         nearbyCount: response.data.nearbyUsersCount || 0,
       });
+      resolvedPoolsRef.current.clear();
       if (typeof response.data.nearbyUsersCount === "number") setNearbyCount(response.data.nearbyUsersCount);
       setNearbyDots(
         Array.isArray(response.data.nearbyUsers)
@@ -423,14 +467,17 @@ export default function AlertsScreen() {
         }
         await loadPool(response.data.poolId);
       }
-      Alert.alert("SOS sent", `${response.data.nearbyUsersCount || 0} nearby helper(s) were notified.`);
+      const helpers = response.data.nearbyUsersCount || 0;
+      setSosFeedback(helpers
+        ? `SOS sent. ${helpers} nearby ${helpers === 1 ? "helper was" : "helpers were"} notified.`
+        : "SOS sent. Nearby helpers will be notified when available.");
     } catch (error) {
       if (error?.response?.status === 409 && error?.response?.data?.poolId) {
         recordDiagnostic("warn", "SOS", "An active SOS already exists; restoring it", {
           poolId: error.response.data.poolId,
         });
         await loadPool(error.response.data.poolId);
-        Alert.alert("Active SOS restored", "Your existing emergency pool is open.");
+        setSosFeedback("Your active SOS is open.");
         return;
       }
       if (!error?.response || error.response.status >= 500) {
@@ -444,7 +491,7 @@ export default function AlertsScreen() {
               poolId: pool._id,
             });
             setActivePool(pool);
-            Alert.alert("SOS confirmed", "The server created your emergency pool. Reconnected to its current state.");
+            setSosFeedback("SOS sent. Reconnected to your active emergency pool.");
             return;
           }
         } catch (reconciliationError) {
@@ -458,36 +505,45 @@ export default function AlertsScreen() {
         status: error?.response?.status || "no response",
       });
       setPoolError(message);
-      Alert.alert("Could not send SOS", message);
     } finally {
       setSosLoading(false);
     }
   };
 
-  const confirmSos = () => {
-    Alert.alert(
-      "Send emergency SOS?",
-      `This will notify nearby helpers and create a private pool. Your live location will be shared with pool members.${nearbyCount ? ` Currently nearby: ${nearbyCount}.` : ""}`,
-      [
-        { text: "Cancel", style: "cancel" },
-        { text: "Send SOS", style: "destructive", onPress: sendSos },
-      ],
-    );
-  };
-
   const runPoolAction = async (action) => {
     if (!activePool?._id || actionLoading) return;
-    if (action === "cancel") {
-      Alert.alert("Cancel this SOS?", "This will notify the emergency pool that the SOS is cancelled.", [
-        { text: "Keep active", style: "cancel" },
-        { text: "Cancel SOS", style: "destructive", onPress: () => submitPoolAction(action) },
-      ]);
-      return;
-    }
     await submitPoolAction(action);
   };
 
+  const openSosLocationInMaps = async () => {
+    if (!sosLocation || !Number.isFinite(sosLocation.latitude) || !Number.isFinite(sosLocation.longitude)) {
+      setPoolError("The SOS location is not available yet.");
+      return;
+    }
+    const url = `https://www.google.com/maps/search/?api=1&query=${sosLocation.latitude},${sosLocation.longitude}`;
+    try {
+      await Linking.openURL(url);
+    } catch (error) {
+      setPoolError(getErrorMessage(error, "Could not open this location in Google Maps."));
+    }
+  };
+
   const submitPoolAction = async (action) => {
+    const poolBeingResolved = activePool;
+    const resolvingPoolId = idString(poolBeingResolved?._id);
+    if (action === "resolve") {
+      resolvedPoolsRef.current.add(resolvingPoolId);
+      setActivePool(null);
+      setMemberLocations({});
+      setNearbyDots([]);
+      setPoolError("");
+      setLoadError("");
+      setLoading(false);
+      setSosFeedback("Resolving emergency…");
+      recordDiagnostic("info", "Pool", "Returning to standby while SOS resolution completes", {
+        poolId: resolvingPoolId,
+      });
+    }
     recordDiagnostic("info", "Pool", `Submitting pool action: ${action}`, {
       poolId: activePool?._id,
     });
@@ -503,10 +559,21 @@ export default function AlertsScreen() {
         setActivePool(null);
         setMemberLocations({});
         setNearbyDots([]);
-      } else {
+      } else if (action !== "resolve") {
         setActivePool((previous) => previous ? { ...previous, status: response.data.status } : previous);
       }
+      if (action === "resolve") {
+        setSosFeedback("");
+        recordDiagnostic("success", "Pool", "SOS resolved; emergency chat ended", {
+          poolId: resolvingPoolId,
+        });
+      }
     } catch (error) {
+      if (action === "resolve") {
+        resolvedPoolsRef.current.delete(resolvingPoolId);
+        setActivePool(poolBeingResolved);
+        setSosFeedback("");
+      }
       recordDiagnostic("error", "Pool", `Pool action failed: ${action}`, {
         status: error?.response?.status || "no response",
       });
@@ -536,97 +603,104 @@ export default function AlertsScreen() {
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
-      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      <KeyboardAvoidingView
+        style={styles.keyboardFrame}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={0}
+      >
+      <ScrollView
+        ref={pageScrollRef}
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled
+        keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+      >
         <View style={styles.topBar}>
-          <View>
-            <Text style={styles.brand}>SafeCircle</Text>
-            <Text style={styles.greeting}>Hello, {user?.name || "there"}</Text>
+          <View style={styles.brandBlock}>
+            <View style={styles.brandMark}><Text style={styles.brandMarkText}>S</Text></View>
+            <View>
+              <Text style={styles.brand}>SafeCircle</Text>
+              <Text style={styles.greeting}>{user?.name || "Safety network"}</Text>
+            </View>
           </View>
           <View style={styles.topActions}>
             <View style={[styles.connection, socketConnected ? styles.online : styles.offline]}>
               <View style={[styles.connectionDot, socketConnected ? styles.onlineDot : styles.offlineDot]} />
-              <Text style={styles.connectionText}>{socketConnected ? "Live" : "Offline"}</Text>
+              <Text style={styles.connectionText}>{socketConnected ? "CONNECTED" : "OFFLINE"}</Text>
             </View>
-            <Pressable onPress={handleSignOut} hitSlop={10}>
+            <Pressable onPress={handleSignOut} hitSlop={10} style={styles.signOutButton}>
               <Text style={styles.signOut}>Sign out</Text>
             </Pressable>
           </View>
         </View>
 
-        <ScreenTitle title="Alerts" subtitle="Emergency support from your nearby community." />
         {logoutError ? <ErrorBanner message={logoutError} /> : null}
-        <Panel style={styles.summary}>
-          <View style={styles.summaryItem}>
-            <Text style={styles.summaryLabel}>GPS</Text>
-            <Text style={[styles.summaryValue, permission === "denied" && styles.dangerText]}>
-              {permission === "granted" ? "Location on" : permission === "denied" ? "Permission off" : "Checking…"}
-            </Text>
-          </View>
-          <View style={styles.summaryDivider} />
-          <View style={styles.summaryItem}>
-            <Text style={styles.summaryLabel}>Nearby helpers</Text>
-            <Text style={styles.summaryValue}>{nearbyCount}</Text>
-          </View>
-          <View style={styles.summaryDivider} />
-          <View style={styles.summaryItem}>
-            <Text style={styles.summaryLabel}>Invitations</Text>
-            <Text style={styles.summaryValue}>{invitations.length}</Text>
-          </View>
-        </Panel>
-
-        {locationError ? (
-          <View style={styles.locationError}>
-            <ErrorBanner message={locationError} />
-            <Pressable onPress={() => setLocationAttempt((value) => value + 1)}>
-              <Text style={styles.retryLocation}>Retry location</Text>
-            </Pressable>
-          </View>
-        ) : null}
-        {loadError ? (
-          <View style={styles.errorBlock}>
-            <ErrorBanner message={loadError} />
-            <Pressable onPress={() => { setLoading(true); refreshPools(); }}><Text style={styles.retryLocation}>Retry</Text></Pressable>
-          </View>
-        ) : null}
-        {poolError ? <ErrorBanner message={poolError} /> : null}
-
-        {invitations.length > 0 ? (
-          <View style={styles.section}>
-            <Text style={styles.sectionHeading}>Nearby SOS invitations</Text>
-            {invitations.map((invitation) => (
-              <InvitationCard
-                key={idString(invitation.poolId)}
-                invitation={invitation}
-                location={myLocation}
-                socket={socket}
-                onAccepted={onInvitationAccepted}
-                onDismissed={onInvitationDismissed}
-              />
-            ))}
-          </View>
-        ) : null}
-
         {loading ? (
-          <Panel style={styles.loadingPanel}>
-            <ActivityIndicator color={colors.primary} />
-            <Text style={styles.loadingText}>Checking your active emergency pool…</Text>
-          </Panel>
+          <View style={styles.loadingPanel}>
+            <ActivityIndicator color={colors.danger} />
+            <Text style={styles.loadingText}>Checking your safety status…</Text>
+          </View>
         ) : activePool ? (
           <View style={styles.section}>
-            <View style={styles.poolTitleRow}>
-              <Text style={styles.sectionHeading}>Emergency support</Text>
-              <Pressable onPress={() => { setLoading(true); refreshPools(); }}><Text style={styles.refresh}>Refresh</Text></Pressable>
+            <View style={styles.activeBanner}>
+              <View style={styles.activePulse} />
+              <View style={styles.activeCopy}>
+                <Text style={styles.activeEyebrow}>{activePool.status === "active" ? "EMERGENCY IN PROGRESS" : "EMERGENCY UPDATE"}</Text>
+                <Text style={styles.activeTitle}>
+                  {activePool.status !== "active"
+                    ? `Pool ${activePool.status}`
+                    : isPoolCreator ? "Your SOS is active" : "You’re helping nearby"}
+                </Text>
+                <Text style={styles.activeSubtitle}>
+                  {activePool.status === "active" ? "Your support circle and live map are below." : "Your emergency support details are below."}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Refresh emergency status"
+                onPress={() => { setLoading(true); refreshPools(); }}
+                style={styles.refreshButton}
+              >
+                <Text style={styles.refreshButtonText}>↻</Text>
+              </Pressable>
             </View>
+            {poolError ? <ErrorBanner message={poolError} /> : null}
             {activePool.status === "active" ? (
               <Panel style={styles.mapPanel}>
-                <Text style={styles.cardHeading}>Live member locations</Text>
-                <Text style={styles.cardSubheading}>Shared only within this emergency pool.</Text>
+                <View style={styles.mapHeading}>
+                  <View style={styles.mapHeadingCopy}>
+                    <Text style={styles.cardHeading}>Live location</Text>
+                    <Text style={styles.cardSubheading}>
+                      {sosLocation && Number.isFinite(sosLocation.latitude) && Number.isFinite(sosLocation.longitude)
+                        ? `${sosLocation.latitude.toFixed(5)}, ${sosLocation.longitude.toFixed(5)}`
+                        : "Waiting for SOS coordinates"}
+                    </Text>
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={openSosLocationInMaps}
+                    disabled={!sosLocation}
+                    style={({ pressed }) => [styles.mapsButton, pressed && styles.mapsButtonPressed, !sosLocation && styles.mapsButtonDisabled]}
+                  >
+                    <Text style={styles.mapsButtonText}>Open in Maps ↗</Text>
+                  </Pressable>
+                </View>
                 <PoolMap
                   members={markerList}
                   center={myLocation}
                   loading={permission !== "granted"}
-                  nearbyDots={isPoolCreator ? nearbyDots : []}
+                  nearbyDots={isPoolCreator ? mapNearbyDots : []}
+                  showRingingLegend={Boolean(isPoolCreator)}
                 />
+                <View style={styles.mapSummary}>
+                  <Text style={styles.mapSummaryText}>
+                    {markerList.filter((member) => !member.isCreator).length} joined
+                    {isPoolCreator ? `  ·  ${ringingPhonesCount} ringing` : ""}
+                  </Text>
+                  <Text style={styles.mapFreshness}>
+                    Ringing phones show their last known location, not live tracking.
+                  </Text>
+                </View>
               </Panel>
             ) : (
               <Panel style={styles.endedPanel}>
@@ -646,73 +720,229 @@ export default function AlertsScreen() {
             <PoolChat key={idString(activePool._id)} poolId={idString(activePool._id)} poolStatus={activePool.status} socket={socket} user={user} />
           </View>
         ) : (
-          <Panel style={styles.sosPanel}>
-            <View style={styles.sosIcon}><Text style={styles.sosIconText}>SOS</Text></View>
-            <Text style={styles.sosTitle}>Need immediate help?</Text>
-            <Text style={styles.sosBody}>
-              Send an emergency alert to nearby helpers. They can join a private pool to coordinate with you.
+          <View style={styles.standbyPage}>
+            <View style={styles.standbyHeader}>
+              <Text style={styles.standbyEyebrow}>SAFETY CENTER</Text>
+              <Text style={styles.standbyTitle}>Need help?</Text>
+              <Text style={styles.standbyDescription}>Tap SOS to alert nearby helpers and share your location.</Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={sosLoading ? "Sending emergency SOS" : "Send emergency SOS now"}
+              accessibilityHint="Immediately alerts nearby helpers. No confirmation step."
+              onPress={() => {
+                setSosFeedback("");
+                sendSos();
+              }}
+              disabled={sosLoading || permission !== "granted" || Boolean(loadError)}
+              style={({ pressed }) => [
+                styles.sosButtonOuter,
+                (sosLoading || permission !== "granted" || loadError) && styles.sosButtonUnavailable,
+                pressed && !sosLoading && permission === "granted" && !loadError && styles.sosButtonPressed,
+              ]}
+            >
+              <View style={styles.sosButtonInner}>
+                {sosLoading ? (
+                  <ActivityIndicator size="large" color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Text style={styles.sosButtonLabel}>SOS</Text>
+                    <View style={styles.sosButtonRule} />
+                    <Text style={styles.sosButtonAction}>SEND ALERT</Text>
+                  </>
+                )}
+              </View>
+            </Pressable>
+            <Text style={styles.sosInstruction}>
+              {sosLoading ? "Sending your alert…" : permission === "granted" ? "One tap. Nearby helpers are notified." : "Turn on location to send an SOS."}
             </Text>
-            <Text style={styles.permissionHint}>
-              Instant alerts require the recipient app to be online. Background push delivery, a loud ringing alarm, and voice rooms are not available yet.
-            </Text>
-            {loadError ? (
-              <EmptyState title="Alerts could not be refreshed" message="Retry loading before creating a new emergency pool." />
-            ) : (
-              <PrimaryButton title="Send emergency SOS" onPress={confirmSos} loading={sosLoading} disabled={permission !== "granted"} tone="danger" />
-            )}
+
+            <View style={styles.statusRow}>
+              <View style={styles.statusItem}>
+                <View style={[styles.statusIcon, permission === "granted" ? styles.statusIconGood : styles.statusIconMuted]}>
+                  <Text style={styles.statusIconText}>⌖</Text>
+                </View>
+                <View style={styles.statusCopy}>
+                  <Text style={styles.statusLabel}>LOCATION</Text>
+                  <Text style={styles.statusValue}>{permission === "granted" ? "Ready" : permission === "denied" ? "Permission off" : "Checking…"}</Text>
+                </View>
+              </View>
+              <View style={styles.statusDivider} />
+              <View style={styles.statusItem}>
+                <View style={[styles.statusIcon, socketConnected ? styles.statusIconGood : styles.statusIconMuted]}>
+                  <Text style={styles.statusIconText}>⌁</Text>
+                </View>
+                <View style={styles.statusCopy}>
+                  <Text style={styles.statusLabel}>NETWORK</Text>
+                  <Text style={styles.statusValue}>{socketConnected ? "Connected" : "Reconnecting"}</Text>
+                </View>
+              </View>
+              {nearbyCount > 0 ? (
+                <>
+                  <View style={styles.statusDivider} />
+                  <View style={styles.statusItem}>
+                    <View style={[styles.statusIcon, styles.statusIconGood]}>
+                      <Text style={styles.statusIconText}>◎</Text>
+                    </View>
+                    <View style={styles.statusCopy}>
+                      <Text style={styles.statusLabel}>NEARBY</Text>
+                      <Text style={styles.statusValue}>{nearbyCount} helpers</Text>
+                    </View>
+                  </View>
+                </>
+              ) : null}
+            </View>
+
             {permission !== "granted" ? (
-              <Text style={styles.permissionHint}>Enable location permission to send an SOS.</Text>
+              <Pressable onPress={() => setLocationAttempt((value) => value + 1)} style={styles.locationAction}>
+                <Text style={styles.locationActionText}>{permission === "denied" ? "Enable location access" : "Retry location check"}</Text>
+                <Text style={styles.locationActionArrow}>→</Text>
+              </Pressable>
             ) : null}
-          </Panel>
+            {sosFeedback ? <View style={styles.successMessage}><Text style={styles.successMark}>✓</Text><Text style={styles.successText}>{sosFeedback}</Text></View> : null}
+            {locationError ? <View style={styles.inlineMessage}><ErrorBanner message={locationError} /></View> : null}
+            {loadError ? (
+              <View style={styles.inlineMessage}>
+                <ErrorBanner message={loadError} />
+                <Pressable onPress={() => { setLoading(true); refreshPools(); }}><Text style={styles.retryLocation}>Retry</Text></Pressable>
+              </View>
+            ) : null}
+            {poolError ? <View style={styles.inlineMessage}><ErrorBanner message={poolError} /></View> : null}
+            <Text style={styles.standby}>Your SOS is shared with nearby helpers using the SafeCircle app.</Text>
+          </View>
         )}
 
-        {!loading && !activePool && invitations.length === 0 && !loadError ? (
-          <Text style={styles.standby}>You’re in standby. If someone nearby sends an SOS, an invitation will appear here.</Text>
+        {invitations.length > 0 ? (
+          <View style={styles.section}>
+            <Text style={styles.sectionHeading}>Nearby requests for help</Text>
+            {invitations.map((invitation) => (
+              <InvitationCard
+                key={idString(invitation.poolId)}
+                invitation={invitation}
+                location={myLocation}
+                socket={socket}
+                onAccepted={onInvitationAccepted}
+                onDismissed={onInvitationDismissed}
+              />
+            ))}
+          </View>
         ) : null}
       </ScrollView>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: colors.background },
-  content: { padding: 18, paddingBottom: 32 },
-  topBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 21 },
-  brand: { color: colors.primary, fontSize: 13, fontWeight: "900", letterSpacing: 0.6 },
-  greeting: { color: colors.ink, fontSize: 17, fontWeight: "700", marginTop: 3 },
-  topActions: { alignItems: "flex-end" },
-  connection: { flexDirection: "row", alignItems: "center", borderRadius: 12, paddingVertical: 5, paddingHorizontal: 9 },
-  online: { backgroundColor: colors.successSoft },
-  offline: { backgroundColor: "#F0F2F1" },
-  connectionDot: { height: 6, width: 6, borderRadius: 3, marginRight: 5 },
-  onlineDot: { backgroundColor: colors.success },
-  offlineDot: { backgroundColor: colors.muted },
-  connectionText: { color: colors.muted, fontSize: 10, fontWeight: "700" },
-  signOut: { color: colors.muted, fontSize: 11, fontWeight: "600", marginTop: 7 },
-  summary: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingVertical: 14, paddingHorizontal: 8 },
-  summaryItem: { alignItems: "center", flex: 1 },
-  summaryLabel: { color: colors.muted, fontSize: 10, fontWeight: "600" },
-  summaryValue: { color: colors.ink, fontSize: 13, fontWeight: "800", marginTop: 4 },
-  summaryDivider: { height: 27, width: 1, backgroundColor: colors.border },
-  dangerText: { color: colors.danger },
-  section: { marginTop: 8 },
-  sectionHeading: { color: colors.ink, fontSize: 17, fontWeight: "800", marginBottom: 12 },
-  poolTitleRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  refresh: { color: colors.primary, fontSize: 12, fontWeight: "700", marginBottom: 12 },
-  locationError: { marginTop: 3 },
-  errorBlock: { marginTop: 4 },
-  retryLocation: { color: colors.primary, fontSize: 12, fontWeight: "700", marginTop: -5, marginBottom: 10 },
-  loadingPanel: { alignItems: "center", paddingVertical: 24 },
-  loadingText: { color: colors.muted, fontSize: 13, marginTop: 9 },
+  safe: { flex: 1, backgroundColor: "#F8F9FB" },
+  keyboardFrame: { flex: 1 },
+  content: { flexGrow: 1, paddingHorizontal: 20, paddingTop: 12, paddingBottom: 36 },
+  topBar: { minHeight: 52, flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 28 },
+  brandBlock: { flexDirection: "row", alignItems: "center", gap: 10 },
+  brandMark: { width: 38, height: 38, alignItems: "center", justifyContent: "center", borderRadius: 13, backgroundColor: "#E94C58" },
+  brandMarkText: { color: "#FFFFFF", fontSize: 18, fontWeight: "900" },
+  brand: { color: "#1C2533", fontSize: 15, fontWeight: "800", letterSpacing: -0.3 },
+  greeting: { color: "#8992A0", fontSize: 11, fontWeight: "500", marginTop: 2 },
+  topActions: { flexDirection: "row", alignItems: "center", gap: 11 },
+  connection: { flexDirection: "row", alignItems: "center", borderRadius: 20, paddingVertical: 7, paddingHorizontal: 9 },
+  online: { backgroundColor: "#E9F7F0" },
+  offline: { backgroundColor: "#EFF1F4" },
+  connectionDot: { height: 6, width: 6, borderRadius: 3, marginRight: 6 },
+  onlineDot: { backgroundColor: "#29A874" },
+  offlineDot: { backgroundColor: "#9AA2AE" },
+  connectionText: { color: "#66717F", fontSize: 8, fontWeight: "800", letterSpacing: 0.45 },
+  signOutButton: { paddingVertical: 8, paddingLeft: 3 },
+  signOut: { color: "#7D8794", fontSize: 10, fontWeight: "650" },
+  standbyPage: { alignItems: "center", paddingTop: 14, paddingBottom: 22 },
+  standbyHeader: { alignItems: "center", marginBottom: 27 },
+  standbyEyebrow: { color: "#E54E5A", fontSize: 9, fontWeight: "900", letterSpacing: 1.8 },
+  standbyTitle: { color: "#1B2432", fontSize: 28, lineHeight: 34, fontWeight: "800", letterSpacing: -0.8, marginTop: 8 },
+  standbyDescription: { maxWidth: 270, color: "#7B8593", fontSize: 12, lineHeight: 18, textAlign: "center", marginTop: 6 },
+  sosButtonOuter: {
+    width: 220,
+    height: 220,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 110,
+    backgroundColor: "#F9DDE0",
+    shadowColor: "#E54C59",
+    shadowOffset: { width: 0, height: 7 },
+    shadowOpacity: 0.2,
+    shadowRadius: 17,
+    elevation: 7,
+  },
+  sosButtonInner: {
+    width: 184,
+    height: 184,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 92,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.35)",
+    backgroundColor: "#E84451",
+  },
+  sosButtonUnavailable: { opacity: 0.48, shadowOpacity: 0.04, elevation: 1 },
+  sosButtonPressed: { transform: [{ scale: 0.97 }], shadowOpacity: 0.1, elevation: 3 },
+  sosButtonLabel: { color: "#FFFFFF", fontSize: 51, lineHeight: 58, fontWeight: "900", letterSpacing: 1 },
+  sosButtonRule: { width: 43, height: 2, borderRadius: 1, marginVertical: 7, backgroundColor: "rgba(255,255,255,0.7)" },
+  sosButtonAction: { color: "#FFFFFF", fontSize: 10, fontWeight: "900", letterSpacing: 1.8 },
+  sosInstruction: { color: "#7A8492", fontSize: 11, fontWeight: "600", marginTop: 17 },
+  statusRow: {
+    width: "100%",
+    maxWidth: 430,
+    minHeight: 74,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 28,
+    paddingVertical: 12,
+    paddingHorizontal: 5,
+    borderWidth: 1,
+    borderColor: "#EAEDF1",
+    borderRadius: 15,
+    backgroundColor: "#FFFFFF",
+  },
+  statusItem: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7 },
+  statusIcon: { width: 29, height: 29, alignItems: "center", justifyContent: "center", borderRadius: 10 },
+  statusIconGood: { backgroundColor: "#EAF7F0" },
+  statusIconMuted: { backgroundColor: "#F1F3F6" },
+  statusIconText: { color: "#697583", fontSize: 16, fontWeight: "700" },
+  statusCopy: { alignItems: "flex-start" },
+  statusLabel: { color: "#9AA3AF", fontSize: 7, fontWeight: "800", letterSpacing: 0.7 },
+  statusValue: { color: "#3E4A58", fontSize: 9, fontWeight: "700", marginTop: 3 },
+  statusDivider: { width: 1, height: 30, backgroundColor: "#EDF0F3" },
+  locationAction: { flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 12 },
+  locationActionText: { color: "#D74754", fontSize: 11, fontWeight: "750" },
+  locationActionArrow: { color: "#D74754", fontSize: 15, fontWeight: "700" },
+  successMessage: { width: "100%", maxWidth: 430, flexDirection: "row", alignItems: "center", gap: 9, marginTop: 17, padding: 12, borderWidth: 1, borderColor: "#CFEBDD", borderRadius: 11, backgroundColor: "#F0FAF5" },
+  successMark: { color: "#258A5C", fontSize: 15, fontWeight: "900" },
+  successText: { flex: 1, color: "#287A57", fontSize: 11, lineHeight: 16, fontWeight: "650" },
+  inlineMessage: { width: "100%", maxWidth: 430, marginTop: 13 },
+  standby: { maxWidth: 330, color: "#A0A8B3", fontSize: 9, lineHeight: 14, textAlign: "center", marginTop: 23 },
+  section: { marginTop: 13 },
+  sectionHeading: { color: "#202A38", fontSize: 16, fontWeight: "800", marginBottom: 12 },
+  retryLocation: { color: colors.primary, fontSize: 12, fontWeight: "700", marginTop: 2 },
+  loadingPanel: { alignItems: "center", paddingVertical: 48 },
+  loadingText: { color: "#818B98", fontSize: 12, marginTop: 10 },
+  activeBanner: { flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 15, padding: 15, borderWidth: 1, borderColor: "#F2D9DC", borderRadius: 14, backgroundColor: "#FFF7F7" },
+  activePulse: { width: 11, height: 11, borderRadius: 6, backgroundColor: "#E64956" },
+  activeCopy: { flex: 1 },
+  activeEyebrow: { color: "#D65A63", fontSize: 8, fontWeight: "900", letterSpacing: 1 },
+  activeTitle: { color: "#242D3A", fontSize: 16, fontWeight: "800", marginTop: 4 },
+  activeSubtitle: { color: "#818A96", fontSize: 10, marginTop: 3 },
+  refreshButton: { width: 34, height: 34, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#F0E4E5" },
+  refreshButtonText: { color: "#D34B57", fontSize: 20, lineHeight: 23 },
   mapPanel: { padding: 12 },
+  mapHeading: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 12 },
+  mapHeadingCopy: { flex: 1 },
   cardHeading: { color: colors.ink, fontSize: 15, fontWeight: "800" },
-  cardSubheading: { color: colors.muted, fontSize: 12, lineHeight: 17, marginTop: 4, marginBottom: 12 },
+  cardSubheading: { color: colors.muted, fontSize: 11, lineHeight: 16, marginTop: 4 },
+  mapsButton: { paddingVertical: 9, paddingHorizontal: 11, borderRadius: 9, backgroundColor: "#FCEBED" },
+  mapsButtonPressed: { opacity: 0.72 },
+  mapsButtonDisabled: { opacity: 0.45 },
+  mapsButtonText: { color: colors.danger, fontSize: 10, fontWeight: "800" },
+  mapSummary: { paddingHorizontal: 4, paddingTop: 10 },
+  mapSummaryText: { color: colors.ink, fontSize: 11, fontWeight: "750" },
+  mapFreshness: { color: colors.muted, fontSize: 9, lineHeight: 14, marginTop: 4 },
   endedPanel: { borderColor: "#F2DADA" },
-  sosPanel: { alignItems: "center", paddingVertical: 25, paddingHorizontal: 20, marginTop: 5, borderColor: "#F0D8DA" },
-  sosIcon: { width: 60, height: 60, borderRadius: 20, alignItems: "center", justifyContent: "center", backgroundColor: colors.dangerSoft, marginBottom: 13 },
-  sosIconText: { color: colors.danger, fontSize: 17, fontWeight: "900" },
-  sosTitle: { color: colors.ink, fontSize: 19, fontWeight: "800", textAlign: "center" },
-  sosBody: { color: colors.muted, fontSize: 13, lineHeight: 19, textAlign: "center", marginTop: 7, marginBottom: 18 },
-  permissionHint: { color: colors.muted, fontSize: 11, marginTop: 10, textAlign: "center" },
-  standby: { color: colors.muted, fontSize: 12, lineHeight: 18, textAlign: "center", paddingHorizontal: 16, marginTop: 3 },
 });
