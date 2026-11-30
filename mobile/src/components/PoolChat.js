@@ -1,120 +1,262 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import api, { getErrorMessage } from "../services/api";
 import { colors } from "../theme";
 import { ErrorBanner, Panel } from "./Ui";
 
+const idString = (value) => (value == null ? "" : String(value));
 const timeLabel = (value) =>
   value ? new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+
+function upsertMessage(messages, incoming) {
+  const index = messages.findIndex((message) =>
+    (incoming.clientTempId && message.clientTempId === incoming.clientTempId) ||
+    (incoming._id && message._id === incoming._id),
+  );
+  if (index < 0) return [...messages, incoming];
+  const next = [...messages];
+  next[index] = { ...next[index], ...incoming };
+  return next;
+}
 
 export default function PoolChat({ poolId, poolStatus, socket, user }) {
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [joined, setJoined] = useState(false);
   const scrollRef = useRef(null);
+  const clientIdPrefix = useId();
+  const messageCounterRef = useRef(0);
+  const joinedRef = useRef(false);
+  const pendingRef = useRef(new Map());
+  const timersRef = useRef(new Map());
   const active = poolStatus === "active";
+  const currentUserId = idString(user?._id || user?.id);
 
-  useEffect(() => {
-    let cancelled = false;
-    api.get(`/pools/${poolId}/messages`)
-      .then((response) => {
-        if (!cancelled) {
-          setMessages(response.data.messages || []);
-          setError("");
-        }
-      })
-      .catch((requestError) => {
-        if (!cancelled) setError(getErrorMessage(requestError, "Could not load chat history."));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => { cancelled = true; };
-  }, [poolId]);
+  const clearTimer = useCallback((clientTempId) => {
+    const timer = timersRef.current.get(clientTempId);
+    if (timer) clearTimeout(timer);
+    timersRef.current.delete(clientTempId);
+  }, []);
 
-  useEffect(() => {
-    if (!socket) return undefined;
-    const onMessage = (message) => {
-      if (message.poolId !== poolId) return;
-      setMessages((previous) => {
-        if (message.clientTempId) {
-          const index = previous.findIndex((entry) => entry.clientTempId === message.clientTempId);
-          if (index >= 0) {
-            const next = [...previous];
-            next[index] = { ...message, status: "sent" };
-            return next;
+  const confirmMessage = useCallback((message) => {
+    if (message.clientTempId) {
+      pendingRef.current.delete(message.clientTempId);
+      clearTimer(message.clientTempId);
+    }
+    setMessages((previous) =>
+      upsertMessage(previous, { ...message, status: "sent", errorText: null }),
+    );
+  }, [clearTimer]);
+
+  const flushQueue = useCallback(() => {
+    if (!active || !socket?.connected || !joinedRef.current) return;
+
+    pendingRef.current.forEach((pending, clientTempId) => {
+      if (pending.sent) return;
+      pending.sent = true;
+      setMessages((previous) => previous.map((message) =>
+        message.clientTempId === clientTempId
+          ? { ...message, status: "sending", errorText: null }
+          : message,
+      ));
+
+      socket.emit(
+        "send-message",
+        { poolId, text: pending.text, clientTempId },
+        (result) => {
+          if (result?.ok && result.message) {
+            confirmMessage(result.message);
+            return;
           }
-        }
-        if (message._id && previous.some((entry) => entry._id === message._id)) return previous;
-        return [...previous, { ...message, status: "sent" }];
-      });
+          clearTimer(clientTempId);
+          pending.sent = false;
+          setMessages((previous) => previous.map((message) =>
+            message.clientTempId === clientTempId
+              ? {
+                  ...message,
+                  status: "failed",
+                  errorText: result?.error?.message || "Message was rejected",
+                }
+              : message,
+          ));
+        },
+      );
+
+      const timer = setTimeout(() => {
+        pending.sent = false;
+        setMessages((previous) => previous.map((message) =>
+          message.clientTempId === clientTempId && message.status === "sending"
+            ? {
+                ...message,
+                status: "failed",
+                errorText: "Delivery not confirmed. Retry safely.",
+              }
+            : message,
+        ));
+        timersRef.current.delete(clientTempId);
+      }, 12000);
+      timersRef.current.set(clientTempId, timer);
+    });
+  }, [active, clearTimer, confirmMessage, poolId, socket]);
+
+  useEffect(() => {
+    if (!poolId) return undefined;
+    let cancelled = false;
+    const loadHistory = async () => {
+      try {
+        const response = await api.get(`/pools/${poolId}/messages`);
+        if (cancelled) return;
+        const serverMessages = response.data.messages || [];
+        const serverTempIds = new Set(
+          serverMessages.map((message) => message.clientTempId).filter(Boolean),
+        );
+        serverTempIds.forEach((clientTempId) => {
+          pendingRef.current.delete(clientTempId);
+          clearTimer(clientTempId);
+        });
+        setMessages((previous) => {
+          const unsaved = previous.filter((message) =>
+            !message._id &&
+            message.clientTempId &&
+            !serverTempIds.has(message.clientTempId),
+          );
+          return [...serverMessages.map((message) => ({ ...message, status: "sent" })), ...unsaved];
+        });
+        setError("");
+      } catch (requestError) {
+        if (!cancelled) setError(getErrorMessage(requestError, "Could not load chat history."));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     };
-    const onError = (deliveryError) => {
-      if (!deliveryError?.clientTempId) return;
-      setMessages((previous) => previous.map((entry) =>
-        entry.clientTempId === deliveryError.clientTempId
-          ? { ...entry, status: "failed", errorText: deliveryError.message || "Delivery failed" }
-          : entry,
+
+    loadHistory();
+    const refreshTimer = active ? setInterval(loadHistory, 5000) : null;
+    return () => {
+      cancelled = true;
+      if (refreshTimer) clearInterval(refreshTimer);
+    };
+  }, [active, clearTimer, poolId]);
+
+  useEffect(() => {
+    if (!socket || !poolId) return undefined;
+    const messageTimers = timersRef.current;
+
+    const joinPool = () => {
+      joinedRef.current = false;
+      setJoined(false);
+      if (active) socket.emit("join-pool", idString(poolId));
+    };
+    const onPoolJoined = (data) => {
+      if (idString(data?.poolId) !== idString(poolId)) return;
+      joinedRef.current = true;
+      setJoined(true);
+      flushQueue();
+    };
+    const onMessage = (message) => {
+      if (idString(message.poolId) !== idString(poolId)) return;
+      confirmMessage(message);
+    };
+    const onMessageError = (deliveryError) => {
+      const clientTempId = deliveryError?.clientTempId;
+      if (!clientTempId) return;
+      const pending = pendingRef.current.get(clientTempId);
+      if (pending) pending.sent = false;
+      clearTimer(clientTempId);
+      setMessages((previous) => previous.map((message) =>
+        message.clientTempId === clientTempId
+          ? {
+              ...message,
+              status: "failed",
+              errorText: deliveryError.message || "Delivery failed",
+            }
+          : message,
       ));
     };
-    socket.on("new-message", onMessage);
-    socket.on("message-error", onError);
-    return () => {
-      socket.off("new-message", onMessage);
-      socket.off("message-error", onError);
+    const onDisconnect = () => {
+      joinedRef.current = false;
+      setJoined(false);
+      pendingRef.current.forEach((pending, clientTempId) => {
+        pending.sent = false;
+        clearTimer(clientTempId);
+      });
+      setMessages((previous) => previous.map((message) =>
+        pendingRef.current.has(message.clientTempId)
+          ? { ...message, status: "queued", errorText: "Connection lost. Waiting to retry safely." }
+          : message,
+      ));
     };
-  }, [poolId, socket]);
+
+    socket.on("connect", joinPool);
+    socket.on("disconnect", onDisconnect);
+    socket.on("pool-joined", onPoolJoined);
+    socket.on("new-message", onMessage);
+    socket.on("message-error", onMessageError);
+    if (socket.connected) joinPool();
+
+    return () => {
+      socket.off("connect", joinPool);
+      socket.off("disconnect", onDisconnect);
+      socket.off("pool-joined", onPoolJoined);
+      socket.off("new-message", onMessage);
+      socket.off("message-error", onMessageError);
+      joinedRef.current = false;
+      messageTimers.forEach((timer) => clearTimeout(timer));
+      messageTimers.clear();
+    };
+  }, [active, clearTimer, confirmMessage, flushQueue, poolId, socket]);
 
   useEffect(() => {
     scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages]);
 
-  const send = () => {
-    const trimmed = text.trim();
-    if (!trimmed || !active || !socket?.connected) return;
-    const clientTempId = `mobile_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    setMessages((previous) => [
-      ...previous,
-      {
-        clientTempId,
-        poolId,
-        senderId: { _id: user?._id || user?.id, name: user?.name || "You" },
-        text: trimmed,
-        createdAt: new Date().toISOString(),
-        status: "sending",
-      },
-    ]);
-    setText("");
-    socket.emit("send-message", { poolId, text: trimmed, clientTempId });
-    setTimeout(() => {
-      setMessages((previous) => previous.map((entry) =>
-        entry.clientTempId === clientTempId && entry.status === "sending"
-          ? { ...entry, status: "failed", errorText: "Message timed out" }
-          : entry,
-      ));
-    }, 6000);
+  const dispatch = (messageText, clientTempId = null) => {
+    messageCounterRef.current += 1;
+    const id = clientTempId || `mobile_${clientIdPrefix}_${messageCounterRef.current}`;
+    pendingRef.current.set(id, { text: messageText, sent: false });
+    const optimisticMessage = {
+      clientTempId: id,
+      poolId,
+      senderId: { _id: currentUserId, name: user?.name || "You" },
+      text: messageText,
+      createdAt: new Date().toISOString(),
+      status: "queued",
+      errorText: null,
+    };
+    setMessages((previous) => upsertMessage(previous, optimisticMessage));
+    flushQueue();
   };
 
-  const retry = (message) => {
-    setMessages((previous) => previous.filter((entry) => entry.clientTempId !== message.clientTempId));
-    setText(message.text);
+  const send = () => {
+    const trimmed = text.trim();
+    if (!trimmed || !active) return;
+    dispatch(trimmed);
+    setText("");
   };
+
+  const retry = (message) => dispatch(message.text, message.clientTempId);
 
   return (
     <Panel style={styles.panel}>
       <Text style={styles.heading}>Group chat</Text>
       <Text style={styles.subheading}>Coordinate with members in this private pool.</Text>
       {error ? <ErrorBanner message={error} /> : null}
-      <ScrollView ref={scrollRef} style={styles.messages} contentContainerStyle={styles.messageContent} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        ref={scrollRef}
+        style={styles.messages}
+        contentContainerStyle={styles.messageContent}
+        keyboardShouldPersistTaps="handled"
+      >
         {loading ? (
           <ActivityIndicator color={colors.primary} />
         ) : messages.length === 0 ? (
           <Text style={styles.empty}>No messages yet. Share an update with the group.</Text>
         ) : messages.map((message, index) => {
           const sender = typeof message.senderId === "object" ? message.senderId : null;
-          const senderId = sender?._id || message.senderId;
-          const isMine = String(senderId) === String(user?._id || user?.id);
+          const senderId = idString(sender?._id || message.senderId);
+          const isMine = senderId === currentUserId;
           return (
             <View key={message._id || message.clientTempId || index} style={[styles.row, isMine && styles.rowMine]}>
               <View style={[styles.bubble, isMine ? styles.bubbleMine : styles.bubbleOther, message.status === "failed" && styles.bubbleFailed]}>
@@ -122,7 +264,8 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
                 <Text style={[styles.messageText, isMine && styles.messageTextMine]}>{message.text}</Text>
                 <View style={styles.metaRow}>
                   <Text style={[styles.meta, isMine && styles.metaMine]}>{timeLabel(message.createdAt)}</Text>
-                  {message.status === "sending" ? <Text style={[styles.meta, styles.pending]}> · Sending</Text> : null}
+                  {message.status === "queued" ? <Text style={[styles.meta, styles.pending]}> · Queued</Text> : null}
+                  {message.status === "sending" ? <Text style={[styles.meta, styles.pending]}> · Saving</Text> : null}
                   {message.status === "failed" ? (
                     <Pressable onPress={() => retry(message)}>
                       <Text style={styles.retry}> · Failed—retry</Text>
@@ -141,18 +284,13 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
             style={styles.input}
             value={text}
             onChangeText={setText}
-            placeholder={socket?.connected ? "Type a message…" : "Reconnecting…"}
+            placeholder={socket?.connected ? (joined ? "Type a message…" : "Joining pool…") : "Reconnecting…"}
             placeholderTextColor={colors.muted}
-            editable={socket?.connected}
             maxLength={2000}
             onSubmitEditing={send}
             returnKeyType="send"
           />
-          <Pressable
-            onPress={send}
-            disabled={!text.trim() || !socket?.connected}
-            style={[styles.sendButton, (!text.trim() || !socket?.connected) && styles.sendDisabled]}
-          >
+          <Pressable onPress={send} disabled={!text.trim()} style={[styles.sendButton, !text.trim() && styles.sendDisabled]}>
             <Text style={styles.sendText}>Send</Text>
           </Pressable>
         </View>
