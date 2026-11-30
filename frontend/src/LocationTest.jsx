@@ -1,6 +1,6 @@
 
 import { useState } from "react";
-import axios from "axios";
+import API from "./config/api";
 
 function LocationTest() {
     const [message, setMessage] = useState("");
@@ -21,32 +21,27 @@ function LocationTest() {
                 const longitude = position.coords.longitude;
 
                 try {
-                    const token = localStorage.getItem("token");
-
-                    const response = await axios.put(
-                        "http://localhost:5000/api/sos/location",
+                    const response = await API.put(
+                        "/sos/location",
                         {
                             latitude,
                             longitude
-                        },
-                        {
-                            headers: {
-                                Authorization: `Bearer ${token}`
-                            }
                         }
                     );
 
                     setMessage(response.data.message);
 
                 } catch (error) {
+                    console.error("Location test request failed:", error);
                     setMessage(
                         error.response?.data?.message ||
+                        error.message ||
                         "Backend connection failed"
                     );
                 }
             },
 
-            (error) => {
+            (_error) => {
                 setMessage("Location permission denied or unavailable");
             }
         );

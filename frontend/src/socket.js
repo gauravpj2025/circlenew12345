@@ -1,7 +1,10 @@
 import { io } from "socket.io-client";
 
+const socketUrl = import.meta.env.VITE_SOCKET_URL ||
+    import.meta.env.VITE_API_URL?.replace(/\/api\/?$/, "");
+
 export const connectSocket = (token) => {
-    return io("http://172.16.112.112:5000", {
+    return io(socketUrl, {
         auth: { token }
     });
 };

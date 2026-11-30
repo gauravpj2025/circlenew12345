@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import API from "./api";
+import API from "./config/api";
 import { connectSocket } from "./socket";
 import MapView from "./MapView";
 import InvitationsInbox from "./components/InvitationsInbox";
+import PoolInvitation from "./components/PoolInvitation";
 import PoolMembersPanel from "./components/PoolMembersPanel";
 import GroupChat from "./components/GroupChat";
 import { formatTime } from "./utils/geo";
@@ -18,6 +19,7 @@ function Home() {
     // ── socket ───────────────────────────────────────────────────────────────
     const [socket, setSocket] = useState(null);
     const [socketConnected, setSocketConnected] = useState(false);
+    const [socketError, setSocketError] = useState("");
     const socketRef = useRef(null);
 
     // ── location ─────────────────────────────────────────────────────────────
@@ -30,6 +32,7 @@ function Home() {
     // ── pool / invitations ───────────────────────────────────────────────────
     const [activePool, setActivePool] = useState(null);
     const [pendingInvitations, setPendingInvitations] = useState([]); // array — ALL invites
+    const [activeInvitation, setActiveInvitation] = useState(null);
     const [memberLocations, setMemberLocations] = useState({});
     const [actionLoading, setActionLoading] = useState(false);
     const [fitTrigger, setFitTrigger] = useState(0);
@@ -57,10 +60,7 @@ function Home() {
     // ── Fetch pool details and set as active ─────────────────────────────────
     const loadPool = useCallback(async (poolId) => {
         try {
-            const token = localStorage.getItem("token");
-            const res = await API.get(`/pools/${poolId}`, {
-                headers: { Authorization: `Bearer ${token}` }
-            });
+            const res = await API.get(`/pools/${poolId}`);
             setActivePool(res.data.pool);
             // Remove that invite from pending list (we're now a member)
             setPendingInvitations((prev) =>
@@ -68,8 +68,9 @@ function Home() {
             );
         } catch (err) {
             console.error("loadPool failed:", err);
+            toast(err.response?.data?.message || "Could not load the emergency pool.", "danger");
         }
-    }, []);
+    }, [toast]);
 
     // ── Initial boot ─────────────────────────────────────────────────────────
     useEffect(() => {
@@ -79,27 +80,80 @@ function Home() {
         const boot = async () => {
             try {
                 const [meRes, activeRes] = await Promise.all([
-                    API.get("/auth/me", { headers: { Authorization: `Bearer ${token}` } }),
-                    API.get("/pools/active", { headers: { Authorization: `Bearer ${token}` } })
+                    API.get("/auth/me"),
+                    API.get("/pools/active")
                 ]);
                 setCurrentUser(meRes.data.user);
 
                 if (activeRes.data.activePool) {
                     setActivePool(activeRes.data.activePool);
                 }
-                // Show ALL pending invitations regardless of active pool
-                if (activeRes.data.pendingInvitations?.length > 0) {
-                    setPendingInvitations(activeRes.data.pendingInvitations);
-                }
+                const invitations = activeRes.data.pendingInvitations || [];
+                setPendingInvitations((prev) => [
+                    ...prev,
+                    ...invitations.filter(
+                        (invitation) => !prev.some((item) => item.poolId === invitation.poolId)
+                    )
+                ]);
+                setActiveInvitation((prev) => prev || invitations[0] || null);
             } catch (err) {
                 if (err.response?.status === 401) {
                     localStorage.removeItem("token");
                     navigate("/");
+                } else {
+                    toast(err.response?.data?.message || "Could not load your account and pool.", "danger");
                 }
             }
         };
         boot();
-    }, [navigate]);
+    }, [navigate, toast]);
+
+    // Keep pool state and incoming invitations fresh even if live events are missed.
+    useEffect(() => {
+        if (!currentUser || !localStorage.getItem("token")) return;
+
+        let cancelled = false;
+        const activePoolId = activePool?._id?.toString();
+
+        const refreshPoolState = async () => {
+            try {
+                const activeRes = await API.get("/pools/active");
+                const invitations = activeRes.data.pendingInvitations || [];
+                let pool = activeRes.data.activePool;
+
+                if (activePoolId) {
+                    const poolRes = await API.get(`/pools/${activePoolId}`);
+                    pool = poolRes.data.pool;
+                }
+
+                if (cancelled) return;
+                setPendingInvitations(invitations);
+                setActiveInvitation((prev) =>
+                    invitations.some((item) => item.poolId === prev?.poolId)
+                        ? prev
+                        : invitations[0] || null
+                );
+                if (pool) {
+                    setActivePool(pool);
+                } else if (activePoolId) {
+                    setActivePool(null);
+                }
+            } catch (error) {
+                if (!cancelled) {
+                    console.error(
+                        "Pool and invitation refresh failed:",
+                        error.response?.data || error.message
+                    );
+                }
+            }
+        };
+
+        const intervalId = setInterval(refreshPoolState, 10000);
+        return () => {
+            cancelled = true;
+            clearInterval(intervalId);
+        };
+    }, [currentUser, activePool?._id]);
 
     // ── Socket setup ─────────────────────────────────────────────────────────
     useEffect(() => {
@@ -112,17 +166,38 @@ function Home() {
 
         sock.on("connect", () => {
             setSocketConnected(true);
-            // Re-join pool room if we reconnect mid-session
-            const pool = activePoolRef.current;
-            if (pool?.status === "active") {
-                sock.emit("join-pool", pool._id.toString());
-            }
+            setSocketError("");
         });
 
         sock.on("disconnect", () => setSocketConnected(false));
 
+        sock.on("connect_error", (error) => {
+            console.error("Socket connection failed:", error);
+            setSocketConnected(false);
+            setSocketError(error.message || "Live connection unavailable");
+        });
+
+        const showInvitation = (data) => {
+            if (!data?.poolId) return;
+            const invitation = {
+                poolId: data.poolId.toString(),
+                senderId: data.senderId?.toString(),
+                senderName: data.senderName || "Someone",
+                senderLocation: data.senderLocation || null,
+                createdAt: data.time || new Date().toISOString()
+            };
+
+            setPendingInvitations((prev) => (
+                prev.some((item) => item.poolId === invitation.poolId)
+                    ? prev
+                    : [invitation, ...prev]
+            ));
+            setActiveInvitation((current) => current || invitation);
+        };
+
         // SOS alert for the nearby helper (shows invitation card)
         sock.on("receive-sos", (data) => {
+            showInvitation(data);
             toast(
                 `🚨 ${data.senderName || "Someone"} nearby sent an SOS!`,
                 "danger",
@@ -132,20 +207,7 @@ function Home() {
 
         // Pool invitation — add to inbox
         sock.on("pool-invitation", (data) => {
-            setPendingInvitations((prev) => {
-                // Avoid duplicates
-                if (prev.some((i) => i.poolId === data.poolId?.toString())) return prev;
-                return [
-                    {
-                        poolId: data.poolId?.toString(),
-                        senderId: data.senderId?.toString(),
-                        senderName: data.senderName || "Someone",
-                        senderLocation: data.senderLocation || null,
-                        createdAt: new Date().toISOString()
-                    },
-                    ...prev
-                ];
-            });
+            showInvitation(data);
             toast(
                 `${data.senderName || "Someone"} needs help nearby! Check your invitations.`,
                 "warning",
@@ -207,6 +269,7 @@ function Home() {
             setPendingInvitations((prev) =>
                 prev.filter((i) => i.poolId !== data?.poolId)
             );
+            setActiveInvitation((prev) => prev?.poolId === data?.poolId ? null : prev);
             setActivePool((prev) => {
                 if (!prev || prev._id?.toString() !== data?.poolId) return prev;
                 return { ...prev, status: data.status || label };
@@ -220,6 +283,7 @@ function Home() {
         sock.on("pool-closed", (d) => onPoolEnded(d, "closed", "info"));
         sock.on("pool-ended", (d) => {
             setPendingInvitations((prev) => prev.filter((i) => i.poolId !== d?.poolId));
+            setActiveInvitation((prev) => prev?.poolId === d?.poolId ? null : prev);
         });
 
         sock.on("pool-error", (data) => {
@@ -245,8 +309,7 @@ function Home() {
                 try {
                     const res = await API.put(
                         "/sos/location",
-                        { latitude, longitude },
-                        { headers: { Authorization: `Bearer ${token}` } }
+                        { latitude, longitude }
                     );
                     if (typeof res.data.nearbyUsersCount === "number") {
                         setNearbyCount(res.data.nearbyUsersCount);
@@ -260,7 +323,9 @@ function Home() {
                             latitude, longitude, accuracy
                         });
                     }
-                } catch { /* location sync fail — silent */ }
+                } catch (error) {
+                    console.error("Location sync failed:", error);
+                }
             },
             (err) => {
                 if (err.code === 1 /* PERMISSION_DENIED */) {
@@ -297,11 +362,9 @@ function Home() {
             async ({ coords: { latitude, longitude, accuracy } }) => {
                 try {
                     setMyLocation({ latitude, longitude, accuracy, updatedAt: new Date().toISOString() });
-                    const token = localStorage.getItem("token");
                     const res = await API.post(
                         "/sos/send",
-                        { latitude, longitude },
-                        { headers: { Authorization: `Bearer ${token}` } }
+                        { latitude, longitude }
                     );
                     setSosConfirmOpen(false);
                     setSosFeedback("");
@@ -316,10 +379,6 @@ function Home() {
                                 (u) => typeof u.latitude === "number" && typeof u.longitude === "number"
                             )
                         );
-                    }
-                    const sock = socketRef.current;
-                    if (sock?.connected && res.data.poolId) {
-                        sock.emit("join-pool", res.data.poolId.toString());
                     }
                     await loadPool(res.data.poolId);
                 } catch (err) {
@@ -347,11 +406,9 @@ function Home() {
         if (!activePool?._id || actionLoading) return;
         setActionLoading(true);
         try {
-            const token = localStorage.getItem("token");
             const res = await API.post(
                 `/pools/${activePool._id}/${endpoint}`,
-                {},
-                { headers: { Authorization: `Bearer ${token}` } }
+                {}
             );
             if (endpoint === "leave") {
                 setActivePool(null);
@@ -416,10 +473,12 @@ function Home() {
     const handleInviteAccepted = (poolId) => {
         loadPool(poolId);
         setPendingInvitations((prev) => prev.filter((i) => i.poolId !== poolId));
+        setActiveInvitation((prev) => prev?.poolId === poolId ? null : prev);
     };
 
     const handleInviteDismissed = (poolId) => {
         setPendingInvitations((prev) => prev.filter((i) => i.poolId !== poolId));
+        setActiveInvitation((prev) => prev?.poolId === poolId ? null : prev);
     };
 
     // ── Derived UI labels ─────────────────────────────────────────────────────
@@ -466,7 +525,9 @@ function Home() {
                 </div>
                 <div className="topbar-actions">
                     <span className={`conn-pill ${socketConnected ? "conn-online" : "conn-offline"}`}>
-                        {socketConnected ? "● Live" : "○ Reconnecting"}
+                        {socketConnected
+                            ? "● Live"
+                            : socketError ? "○ Live unavailable" : "○ Reconnecting"}
                     </span>
                     <button type="button" className="btn btn-ghost" onClick={handleLogout}>
                         Logout
@@ -515,7 +576,6 @@ function Home() {
                 <InvitationsInbox
                     invitations={pendingInvitations}
                     myLocation={myLocation}
-                    socket={socket}
                     onAccepted={handleInviteAccepted}
                     onDismissed={handleInviteDismissed}
                 />
@@ -678,6 +738,16 @@ function Home() {
                         </div>
                     )}
                 </main>
+            )}
+
+            {activeInvitation && (
+                <PoolInvitation
+                    invitation={activeInvitation}
+                    myLocation={myLocation}
+                    onClose={() => handleInviteDismissed(activeInvitation.poolId)}
+                    onAccept={handleInviteAccepted}
+                    onNotify={toast}
+                />
             )}
 
             {/* ════════ SOS CONFIRM MODAL ════════ */}

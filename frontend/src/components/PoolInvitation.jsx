@@ -1,8 +1,8 @@
 import { useState } from "react";
-import API from "../api";
+import API from "../config/api";
 import { calculateDistanceMeters, formatDistance } from "../utils/geo";
 
-function PoolInvitation({ invitation, socket, myLocation, onClose, onAccept, onNotify }) {
+function PoolInvitation({ invitation, myLocation, onClose, onAccept, onNotify }) {
     const [submitting, setSubmitting] = useState(false);
     const [errorMsg, setErrorMsg] = useState("");
 
@@ -22,18 +22,7 @@ function PoolInvitation({ invitation, socket, myLocation, onClose, onAccept, onN
         setSubmitting(true);
         setErrorMsg("");
         try {
-            const token = localStorage.getItem("token");
-            await API.post(
-                `/pools/${invitation.poolId}/accept`,
-                {},
-                {
-                    headers: { Authorization: `Bearer ${token}` }
-                }
-            );
-
-            if (socket) {
-                socket.emit("join-pool", invitation.poolId);
-            }
+            await API.post(`/pools/${invitation.poolId}/accept`, {});
 
             onNotify?.("You joined the emergency pool.", "success");
             onAccept(invitation.poolId);
@@ -51,14 +40,7 @@ function PoolInvitation({ invitation, socket, myLocation, onClose, onAccept, onN
         setSubmitting(true);
         setErrorMsg("");
         try {
-            const token = localStorage.getItem("token");
-            await API.post(
-                `/pools/${invitation.poolId}/reject`,
-                {},
-                {
-                    headers: { Authorization: `Bearer ${token}` }
-                }
-            );
+            await API.post(`/pools/${invitation.poolId}/reject`, {});
 
             onNotify?.("Invitation declined.", "info");
             onClose();

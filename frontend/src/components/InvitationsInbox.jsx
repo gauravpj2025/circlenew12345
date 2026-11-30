@@ -1,5 +1,5 @@
 import { useState } from "react";
-import API from "../api";
+import API from "../config/api";
 import { formatDistance, calculateDistanceMeters } from "../utils/geo";
 
 /**
@@ -9,7 +9,7 @@ import { formatDistance, calculateDistanceMeters } from "../utils/geo";
  * onAccepted(poolId) → Home will fetch pool details and switch to emergency view.
  * onDismissed(poolId) → removes the card from state.
  */
-function InvitationsInbox({ invitations, myLocation, socket, onAccepted, onDismissed }) {
+function InvitationsInbox({ invitations, myLocation, onAccepted, onDismissed }) {
     const [busy, setBusy] = useState({}); // poolId → "accepting"|"rejecting"
     const [errors, setErrors] = useState({});
 
@@ -19,16 +19,7 @@ function InvitationsInbox({ invitations, myLocation, socket, onAccepted, onDismi
         setBusy((b) => ({ ...b, [inv.poolId]: "accepting" }));
         setErrors((e) => ({ ...e, [inv.poolId]: "" }));
         try {
-            const token = localStorage.getItem("token");
-            await API.post(
-                `/pools/${inv.poolId}/accept`,
-                {},
-                { headers: { Authorization: `Bearer ${token}` } }
-            );
-            // Join the socket room
-            if (socket?.connected) {
-                socket.emit("join-pool", inv.poolId);
-            }
+            await API.post(`/pools/${inv.poolId}/accept`, {});
             onAccepted(inv.poolId);
         } catch (err) {
             setErrors((e) => ({
@@ -44,12 +35,7 @@ function InvitationsInbox({ invitations, myLocation, socket, onAccepted, onDismi
         setBusy((b) => ({ ...b, [inv.poolId]: "rejecting" }));
         setErrors((e) => ({ ...e, [inv.poolId]: "" }));
         try {
-            const token = localStorage.getItem("token");
-            await API.post(
-                `/pools/${inv.poolId}/reject`,
-                {},
-                { headers: { Authorization: `Bearer ${token}` } }
-            );
+            await API.post(`/pools/${inv.poolId}/reject`, {});
             onDismissed(inv.poolId);
         } catch (err) {
             setErrors((e) => ({
