@@ -6,10 +6,10 @@ connect to MongoDB directly.
 
 ## Run on Android
 
-1. Copy `.env.example` to `.env`. The sample URL is for an Android emulator.
-   For a physical phone, set `EXPO_PUBLIC_API_URL` and `EXPO_PUBLIC_SOCKET_URL`
-   to the development computer's LAN address and keep the phone on the same
-   network. The backend must be reachable on port 5000.
+1. Copy `.env.example` to `.env`; it points to the hosted backend. For local
+   development, set `EXPO_PUBLIC_API_URL` and `EXPO_PUBLIC_SOCKET_URL` to the
+   development computer's reachable LAN address and keep the phone on the same
+   network. The local backend must be reachable on port 5000.
 2. From this directory run `npm install`, then `npm start`. Press `a` to open an
    Android emulator or scan the QR code with Expo Go on a phone.
 3. Expo Go includes the map library. A standalone Android build also needs a
