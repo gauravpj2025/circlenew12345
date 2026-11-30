@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import api, { getErrorMessage } from "../services/api";
 import { recordDiagnostic } from "../services/diagnostics";
@@ -10,17 +10,6 @@ const idString = (value) => (value == null ? "" : String(value));
 const timeLabel = (value) =>
   value ? new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
 
-function upsertMessage(messages, incoming) {
-  const index = messages.findIndex((message) =>
-    (incoming.clientTempId && message.clientTempId === incoming.clientTempId) ||
-    (incoming._id && message._id === incoming._id),
-  );
-  if (index < 0) return [...messages, incoming];
-  const next = [...messages];
-  next[index] = { ...next[index], ...incoming };
-  return next;
-}
-
 export default function PoolChat({ poolId, poolStatus, socket, user }) {
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState("");
@@ -30,8 +19,9 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
   const scrollRef = useRef(null);
   const pendingTimers = useRef(new Map());
   const active = poolStatus === "active";
+  const currentUserId = idString(user?._id || user?.id);
 
-  const verifyPendingMessage = async (pendingMessage) => {
+  const verifyPendingMessage = useCallback(async (pendingMessage) => {
     setMessages((previous) => previous.map((entry) =>
       entry.clientTempId === pendingMessage.clientTempId
         ? { ...entry, status: "checking", errorText: "" }
@@ -39,7 +29,6 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
     ));
     try {
       const response = await api.get(`/pools/${poolId}/messages`);
-      const senderId = String(user?._id || user?.id);
       const sentAt = Date.parse(pendingMessage.createdAt);
       const knownIds = new Set(
         messages.filter((entry) => entry._id).map((entry) => String(entry._id)),
@@ -50,7 +39,7 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
             ? entry.senderId?._id
             : entry.senderId;
           const createdAt = Date.parse(entry.createdAt);
-          return String(entrySenderId) === senderId &&
+          return String(entrySenderId) === currentUserId &&
             entry.text === pendingMessage.text &&
             createdAt >= sentAt - 5000 &&
             createdAt <= Date.now() + 5000 &&
@@ -84,12 +73,11 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
           : entry,
       ));
     }
-  };
+  }, [currentUserId, messages, poolId]);
 
   useEffect(() => {
     if (!poolId) return undefined;
     let cancelled = false;
-    const timers = pendingTimers.current;
     api.get(`/pools/${poolId}/messages`)
       .then((response) => {
         if (!cancelled) {
@@ -115,28 +103,23 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
       });
     return () => {
       cancelled = true;
-      timers.forEach(clearTimeout);
-      timers.clear();
     };
   }, [poolId]);
 
   useEffect(() => {
     if (!socket || !poolId) return undefined;
-    const messageTimers = timersRef.current;
+    const messageTimers = pendingTimers.current;
 
     const joinPool = () => {
-      joinedRef.current = false;
       setJoined(false);
       if (active) socket.emit("join-pool", idString(poolId));
     };
     const onPoolJoined = (data) => {
       if (idString(data?.poolId) !== idString(poolId)) return;
-      joinedRef.current = true;
       setJoined(true);
-      flushQueue();
     };
     const onMessage = (message) => {
-      if (message.poolId !== poolId) return;
+      if (idString(message.poolId) !== idString(poolId)) return;
       recordDiagnostic("success", "Chat", "Message received", { poolId });
       if (message.clientTempId && pendingTimers.current.has(message.clientTempId)) {
         clearTimeout(pendingTimers.current.get(message.clientTempId));
@@ -155,7 +138,8 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
         return [...previous, { ...message, status: "sent" }];
       });
     };
-    const onError = (deliveryError) => {
+    const onDisconnect = () => setJoined(false);
+    const onMessageError = (deliveryError) => {
       if (!deliveryError?.clientTempId) return;
       recordDiagnostic("error", "Chat", "Server rejected a message", { poolId });
       if (pendingTimers.current.has(deliveryError.clientTempId)) {
@@ -182,36 +166,19 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
       socket.off("pool-joined", onPoolJoined);
       socket.off("new-message", onMessage);
       socket.off("message-error", onMessageError);
-      joinedRef.current = false;
+      setJoined(false);
       messageTimers.forEach((timer) => clearTimeout(timer));
       messageTimers.clear();
     };
-  }, [active, clearTimer, confirmMessage, flushQueue, poolId, socket]);
+  }, [active, poolId, socket]);
 
   useEffect(() => {
     scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages]);
 
-  const dispatch = (messageText, clientTempId = null) => {
-    messageCounterRef.current += 1;
-    const id = clientTempId || `mobile_${clientIdPrefix}_${messageCounterRef.current}`;
-    pendingRef.current.set(id, { text: messageText, sent: false });
-    const optimisticMessage = {
-      clientTempId: id,
-      poolId,
-      senderId: { _id: currentUserId, name: user?.name || "You" },
-      text: messageText,
-      createdAt: new Date().toISOString(),
-      status: "queued",
-      errorText: null,
-    };
-    setMessages((previous) => upsertMessage(previous, optimisticMessage));
-    flushQueue();
-  };
-
   const send = () => {
     const trimmed = text.trim();
-    if (!trimmed || !active || !socket?.connected) return;
+    if (!trimmed || !active || !socket?.connected || !joined) return;
     const clientTempId = `mobile_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const sentAt = new Date().toISOString();
     recordDiagnostic("info", "Chat", "Sending message", { poolId, characterCount: trimmed.length });
@@ -220,7 +187,7 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
       {
         clientTempId,
         poolId,
-        senderId: { _id: user?._id || user?.id, name: user?.name || "You" },
+        senderId: { _id: currentUserId, name: user?.name || "You" },
         text: trimmed,
         createdAt: sentAt,
         status: "sending",
