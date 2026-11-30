@@ -1,0 +1,295 @@
+const express = require("express");
+const Message = require("../models/Message");
+const Pool = require("../models/Pool");
+const User = require("../models/User");
+const auth = require("../middleware/auth");
+
+const router = express.Router();
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+function idStr(v) { return v?.toString(); }
+
+const populatePool = (query) =>
+    query
+        .populate("creator", "_id name location lastLocationUpdate")
+        .populate("members", "_id name location lastLocationUpdate")
+        .populate("invitations.user", "_id name");
+
+async function handlePoolEnd(req, res, newStatus, eventName, successMessage) {
+    try {
+        const { poolId } = req.params;
+        const pool = await Pool.findById(poolId);
+
+        if (!pool) return res.status(404).json({ message: "Emergency pool not found" });
+
+        if (idStr(pool.creator) !== req.user.id) {
+            return res.status(403).json({ message: "Only the SOS creator can perform this action" });
+        }
+
+        if (pool.status !== "active") {
+            return res.status(400).json({ message: `Pool is already ${pool.status}` });
+        }
+
+        pool.status = newStatus;
+        pool.endedAt = new Date();
+        await pool.save();
+
+        const io = req.app.get("io");
+        if (io) {
+            const payload = {
+                poolId: idStr(pool._id),
+                status: newStatus,
+                endedAt: pool.endedAt,
+                message: successMessage
+            };
+
+            io.to(idStr(pool._id)).emit(eventName, payload);
+            io.to(idStr(pool._id)).emit("pool-ended", payload);
+
+            pool.invitations.forEach((inv) => {
+                if (inv.status === "pending") {
+                    io.to(idStr(inv.user)).emit("pool-ended", payload);
+                }
+            });
+
+            io.in(idStr(pool._id)).socketsLeave(idStr(pool._id));
+        }
+
+        res.json({ message: successMessage, poolId: pool._id, status: newStatus });
+    } catch (error) {
+        console.error(`Pool ${newStatus} error:`, error);
+        res.status(500).json({ message: `Failed to ${newStatus} pool` });
+    }
+}
+
+// ── routes ────────────────────────────────────────────────────────────────────
+
+/**
+ * GET /api/pools/active
+ * Returns:
+ *   activePool  – pool where the user is a MEMBER (null if none)
+ *   pendingInvitations – ALL pools where the user has a pending invite
+ *                        (returned as array so the UI can list them all)
+ */
+router.get("/active", auth, async (req, res) => {
+    try {
+        const activePool = await populatePool(
+            Pool.findOne({ status: "active", members: req.user.id }).sort({ createdAt: -1 })
+        );
+
+        // All live pools where I was invited but haven't responded yet
+        const pendingPools = await Pool.find({
+            status: "active",
+            invitations: { $elemMatch: { user: req.user.id, status: "pending" } }
+        })
+            .populate("creator", "_id name")
+            .sort({ createdAt: -1 });
+
+        const pendingInvitations = pendingPools.map((pool) => ({
+            poolId: idStr(pool._id),
+            senderId: idStr(pool.creator?._id),
+            senderName: pool.creator?.name || "Someone",
+            message: "Someone nearby needs help. Join their emergency pool.",
+            senderLocation: pool.sosLocation || null,
+            createdAt: pool.createdAt
+        }));
+
+        res.json({ activePool, pendingInvitations });
+    } catch (error) {
+        console.error("Get active pool error:", error);
+        res.status(500).json({ message: "Failed to fetch active pool" });
+    }
+});
+
+/**
+ * GET /api/pools/:poolId
+ * Returns full pool details — accessible to members only.
+ */
+router.get("/:poolId", auth, async (req, res) => {
+    try {
+        const { poolId } = req.params;
+
+        const pool = await populatePool(
+            Pool.findOne({ _id: poolId, members: req.user.id })
+        );
+
+        if (!pool) {
+            return res.status(403).json({ message: "You are not a member of this pool" });
+        }
+
+        res.json({ pool });
+    } catch (error) {
+        console.error("Get pool error:", error);
+        res.status(500).json({ message: "Failed to fetch pool details" });
+    }
+});
+
+/**
+ * POST /api/pools/:poolId/accept
+ * Accept an invitation → become a member → auto-join socket room.
+ */
+router.post("/:poolId/accept", auth, async (req, res) => {
+    try {
+        const { poolId } = req.params;
+        const userId = req.user.id;
+
+        const pool = await Pool.findOne({
+            _id: poolId,
+            status: "active",
+            invitations: { $elemMatch: { user: userId, status: "pending" } }
+        });
+
+        if (!pool) {
+            return res.status(404).json({ message: "Invitation not found or already responded to" });
+        }
+
+        const invitation = pool.invitations.find((i) => idStr(i.user) === userId);
+        invitation.status = "accepted";
+
+        if (!pool.members.some((m) => idStr(m) === userId)) {
+            pool.members.push(userId);
+        }
+
+        await pool.save();
+
+        const user = await User.findById(userId).select("_id name location lastLocationUpdate");
+
+        const io = req.app.get("io");
+        if (io) {
+            // Add all of this user's sockets to the pool room
+            io.in(userId).socketsJoin(idStr(pool._id));
+
+            // Notify everyone in the pool that a new member joined
+            io.to(idStr(pool._id)).emit("pool-member-joined", {
+                poolId: idStr(pool._id),
+                user
+            });
+        }
+
+        res.json({ message: "Pool invitation accepted", poolId: pool._id });
+    } catch (error) {
+        console.error("Accept invitation error:", error);
+        res.status(500).json({ message: "Failed to accept invitation" });
+    }
+});
+
+/**
+ * POST /api/pools/:poolId/reject
+ * Reject an invitation — user stays out of the pool.
+ */
+router.post("/:poolId/reject", auth, async (req, res) => {
+    try {
+        const { poolId } = req.params;
+        const userId = req.user.id;
+
+        const pool = await Pool.findOne({
+            _id: poolId,
+            status: "active",
+            invitations: { $elemMatch: { user: userId, status: "pending" } }
+        });
+
+        if (!pool) {
+            return res.status(404).json({ message: "Invitation not found or already responded to" });
+        }
+
+        const invitation = pool.invitations.find((i) => idStr(i.user) === userId);
+        invitation.status = "rejected";
+        await pool.save();
+
+        const io = req.app.get("io");
+        if (io) {
+            io.to(idStr(pool._id)).emit("pool-invitation-updated", {
+                poolId: idStr(pool._id),
+                userId,
+                status: "rejected"
+            });
+        }
+
+        res.json({ message: "Pool invitation rejected" });
+    } catch (error) {
+        console.error("Reject invitation error:", error);
+        res.status(500).json({ message: "Failed to reject invitation", error: error.message });
+    }
+});
+
+/**
+ * POST /api/pools/:poolId/leave
+ * Non-creator members can leave an active pool.
+ */
+router.post("/:poolId/leave", auth, async (req, res) => {
+    try {
+        const { poolId } = req.params;
+        const userId = req.user.id;
+
+        const pool = await Pool.findOne({ _id: poolId, status: "active", members: userId });
+
+        if (!pool) {
+            return res.status(404).json({ message: "Active pool not found or you are not a member" });
+        }
+
+        if (idStr(pool.creator) === userId) {
+            return res.status(400).json({
+                message: "SOS creator cannot leave — resolve, cancel, or close the pool instead."
+            });
+        }
+
+        pool.members = pool.members.filter((m) => idStr(m) !== userId);
+        await pool.save();
+
+        const user = await User.findById(userId).select("_id name");
+
+        const io = req.app.get("io");
+        if (io) {
+            io.in(userId).socketsLeave(idStr(pool._id));
+            io.to(idStr(pool._id)).emit("pool-member-left", {
+                poolId: idStr(pool._id),
+                userId,
+                name: user?.name || "A member"
+            });
+        }
+
+        res.json({ message: "Left emergency pool", poolId: pool._id });
+    } catch (error) {
+        console.error("Leave pool error:", error);
+        res.status(500).json({ message: "Failed to leave pool" });
+    }
+});
+
+// Pool end actions (creator only)
+router.post("/:poolId/resolve", auth, (req, res) =>
+    handlePoolEnd(req, res, "resolved", "sos-resolved", "Emergency marked as resolved")
+);
+router.post("/:poolId/cancel", auth, (req, res) =>
+    handlePoolEnd(req, res, "cancelled", "sos-cancelled", "SOS emergency was cancelled")
+);
+router.post("/:poolId/close", auth, (req, res) =>
+    handlePoolEnd(req, res, "closed", "pool-closed", "Emergency pool was closed")
+);
+
+/**
+ * GET /api/pools/:poolId/messages
+ * Retrieve chat history for a pool (members only).
+ */
+router.get("/:poolId/messages", auth, async (req, res) => {
+    try {
+        const { poolId } = req.params;
+
+        const pool = await Pool.findOne({ _id: poolId, members: req.user.id });
+
+        if (!pool) {
+            return res.status(403).json({ message: "You are not a member of this pool" });
+        }
+
+        const messages = await Message.find({ poolId })
+            .populate("senderId", "name")
+            .sort({ createdAt: 1 });
+
+        res.json({ messages });
+    } catch (error) {
+        console.error("Chat history error:", error);
+        res.status(500).json({ message: "Failed to retrieve messages" });
+    }
+});
+
+module.exports = router;

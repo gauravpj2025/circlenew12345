@@ -1,89 +1,69 @@
-
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-
 import API from "./api";
-import { connectSocket } from "./socket";
 
 function Login() {
-
     const navigate = useNavigate();
 
     const [email, setEmail] = useState("");
     const [password, setPassword] = useState("");
     const [message, setMessage] = useState("");
+    const [loading, setLoading] = useState(false);
 
     const handleLogin = async (e) => {
         e.preventDefault();
+        setLoading(true);
+        setMessage("");
 
         try {
-            // LOGIN REQUEST
-            const response = await API.post("/auth/login", {
-                email,
-                password
-            });
-
-            // GET JWT TOKEN
-            const token = response.data.token;
-
-            // SAVE TOKEN
-            localStorage.setItem("token", token);
-
-            // NAVIGATE TO HOME
+            const response = await API.post("/auth/login", { email, password });
+            localStorage.setItem("token", response.data.token);
             navigate("/home");
-
         } catch (error) {
-    console.log("LOGIN ERROR:", error);
-    console.log("SERVER RESPONSE:", error.response);
-
-    setMessage(
-        error.response?.data?.message ||
-        error.message ||
-        "Login failed"
-    );
-}
+            setMessage(
+                error.response?.data?.message || error.message || "Login failed"
+            );
+        } finally {
+            setLoading(false);
+        }
     };
 
     return (
-        <div>
+        <div className="auth-page">
+            <div className="auth-card">
+                <h1>Welcome Back</h1>
+                <p className="auth-subtitle">Sign in to SafeCircle Women Safety</p>
 
-            <h1>Login</h1>
+                <form onSubmit={handleLogin} className="auth-form">
+                    <input
+                        type="email"
+                        placeholder="Email address"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        className="auth-input"
+                        required
+                    />
 
-            <form onSubmit={handleLogin}>
+                    <input
+                        type="password"
+                        placeholder="Password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        className="auth-input"
+                        required
+                    />
 
-                <input
-                    type="email"
-                    placeholder="Email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    required
-                />
+                    <button type="submit" className="btn btn-primary" disabled={loading}>
+                        {loading ? "Signing in..." : "Login"}
+                    </button>
+                </form>
 
-                <br /><br />
+                {message && <p className="form-error">{message}</p>}
 
-                <input
-                    type="password"
-                    placeholder="Password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                />
-
-                <br /><br />
-
-                <button type="submit">
-                    Login
-                </button>
-
-            </form>
-
-            <p>{message}</p>
-
-            <p>
-                Don't have an account?
-                <Link to="/register"> Register</Link>
-            </p>
-
+                <p className="auth-footer">
+                    Don&apos;t have an account? <Link to="/register">Register</Link>
+                </p>
+            </div>
         </div>
     );
 }
