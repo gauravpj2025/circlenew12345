@@ -10,6 +10,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -17,53 +18,67 @@ import { EmptyState, ErrorBanner, Panel, ScreenTitle } from "../components/Ui";
 import api, { getErrorMessage } from "../services/api";
 import { colors } from "../theme";
 
+const DEFAULT_CATEGORIES = [
+  { id: "all", label: "All" },
+  { id: "personal-alarms", label: "Personal alarms" },
+  { id: "wearable-sos", label: "Wearable SOS" },
+  { id: "gps-trackers", label: "GPS trackers" },
+  { id: "travel-safety", label: "Travel safety" },
+];
+
 export default function MarketplaceScreen() {
   const [products, setProducts] = useState([]);
+  const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
+  const [searchText, setSearchText] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState("all");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
+  const [reloadKey, setReloadKey] = useState(0);
 
-  const requestProducts = useCallback(async () => {
+  const requestProducts = useCallback(async (search, category, signal) => {
     const response = await api.get("/marketplace/products", {
+      params: { search, category },
+      signal,
       timeout: 14000,
       skipSafeRetries: true,
     });
-    return Array.isArray(response.data?.products) ? response.data.products : [];
+    return response.data;
   }, []);
-
-  const loadProducts = useCallback(async (refresh = false) => {
-    if (refresh) setRefreshing(true);
-    else setLoading(true);
-    setError("");
-
-    try {
-      setProducts(await requestProducts());
-    } catch (requestError) {
-      setError(getErrorMessage(requestError, "Could not load marketplace products."));
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [requestProducts]);
 
   useEffect(() => {
     let active = true;
-    requestProducts()
-      .then((items) => {
-        if (active) setProducts(items);
-      })
-      .catch((requestError) => {
-        if (active) {
-          setError(getErrorMessage(requestError, "Could not load marketplace products."));
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    const controller = new AbortController();
+    const delay = searchText.trim() ? 500 : 0;
+    const timer = setTimeout(() => {
+      setLoading(true);
+      setError("");
+      requestProducts(searchText.trim(), selectedCategory, controller.signal)
+        .then((data) => {
+          if (!active) return;
+          setProducts(Array.isArray(data?.products) ? data.products : []);
+          if (Array.isArray(data?.categories) && data.categories.length > 0) {
+            setCategories(data.categories);
+          }
+        })
+        .catch((requestError) => {
+          if (active) {
+            setError(getErrorMessage(requestError, "Could not load marketplace products."));
+          }
+        })
+        .finally(() => {
+          if (active) {
+            setLoading(false);
+            setRefreshing(false);
+          }
+        });
+    }, delay);
     return () => {
       active = false;
+      clearTimeout(timer);
+      controller.abort();
     };
-  }, [requestProducts]);
+  }, [requestProducts, searchText, selectedCategory, reloadKey]);
 
   const openProduct = async (url) => {
     try {
@@ -76,6 +91,15 @@ export default function MarketplaceScreen() {
     }
   };
 
+  const refreshProducts = () => {
+    setRefreshing(true);
+    setReloadKey((key) => key + 1);
+  };
+
+  const retryProducts = () => {
+    setReloadKey((key) => key + 1);
+  };
+
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
       <ScrollView
@@ -83,7 +107,7 @@ export default function MarketplaceScreen() {
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
-            onRefresh={() => loadProducts(true)}
+            onRefresh={refreshProducts}
             tintColor={colors.primary}
           />
         }
@@ -106,8 +130,57 @@ export default function MarketplaceScreen() {
           </View>
         </Panel>
 
+        <View style={styles.searchBox}>
+          <Ionicons name="search-outline" size={19} color={colors.muted} />
+          <TextInput
+            accessibilityLabel="Search safety products"
+            value={searchText}
+            onChangeText={setSearchText}
+            placeholder="Search safety products"
+            placeholderTextColor="#91A09C"
+            returnKeyType="search"
+            style={styles.searchInput}
+          />
+          {searchText.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear search"
+              onPress={() => setSearchText("")}
+              hitSlop={8}
+            >
+              <Ionicons name="close-circle" size={20} color={colors.muted} />
+            </Pressable>
+          ) : null}
+        </View>
+
+        <Text style={styles.categoryLabel}>Categories</Text>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.categoryList}
+        >
+          {categories.map((option) => {
+            const selected = option.id === selectedCategory;
+            return (
+              <Pressable
+                key={option.id}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                onPress={() => setSelectedCategory(option.id)}
+                style={[styles.categoryChip, selected && styles.categoryChipSelected]}
+              >
+                <Text style={[styles.categoryText, selected && styles.categoryTextSelected]}>
+                  {option.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+
         <View style={styles.sectionHeading}>
-          <Text style={styles.sectionTitle}>Product listings</Text>
+          <Text style={styles.sectionTitle}>
+            {searchText.trim() ? "Search results" : "Product listings"}
+          </Text>
           {products.length > 0 ? (
             <Text style={styles.resultCount}>{products.length} found</Text>
           ) : null}
@@ -164,16 +237,18 @@ export default function MarketplaceScreen() {
         ) : (
           <Panel style={styles.emptyPanel}>
             <EmptyState
-              title={error ? "Listings unavailable" : "No listings found"}
+              title={error ? "Listings unavailable" : "No products found"}
               message={
                 error
                   ? "Check your connection and try again."
-                  : "There are no product listings to show right now."
+                  : searchText.trim()
+                    ? `No products match “${searchText.trim()}”. Try another search.`
+                    : "Try another category or check back later."
               }
             />
             <Pressable
               accessibilityRole="button"
-              onPress={() => loadProducts()}
+              onPress={retryProducts}
               style={styles.retryButton}
             >
               <Text style={styles.retryText}>Try again</Text>
@@ -206,6 +281,32 @@ const styles = StyleSheet.create({
   introCopy: { flex: 1 },
   introTitle: { color: colors.ink, fontSize: 15, fontWeight: "800" },
   introBody: { color: colors.muted, fontSize: 12, lineHeight: 18, marginTop: 4 },
+  searchBox: {
+    minHeight: 50,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    backgroundColor: colors.surface,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: colors.border,
+    marginBottom: 16,
+  },
+  searchInput: { flex: 1, color: colors.ink, fontSize: 14, paddingVertical: 11, marginLeft: 9 },
+  categoryLabel: { color: colors.ink, fontSize: 14, fontWeight: "800", marginBottom: 9 },
+  categoryList: { paddingBottom: 8, paddingRight: 20 },
+  categoryChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 20,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    marginRight: 8,
+  },
+  categoryChipSelected: { backgroundColor: colors.primary, borderColor: colors.primary },
+  categoryText: { color: colors.muted, fontSize: 12, fontWeight: "700" },
+  categoryTextSelected: { color: "#FFFFFF" },
   sectionHeading: {
     flexDirection: "row",
     alignItems: "center",

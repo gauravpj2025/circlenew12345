@@ -70,12 +70,51 @@ test("Google Shopping products are normalized and provider results are cached", 
     clearMarketplaceCache();
 });
 
+test("search text and selected category are passed to provider queries and cached separately", async () => {
+    clearMarketplaceCache();
+    const queries = [];
+    const fetchImpl = async (url) => {
+        queries.push(url.searchParams.get("query"));
+        return {
+            ok: true,
+            json: async () => ({
+                shopping_results: [{
+                    product_id: "search-result",
+                    title: "Wearable panic button",
+                    product_link: "https://shop.example.test/panic-button"
+                }]
+            })
+        };
+    };
+
+    await getMarketplaceProducts({
+        apiKey: "test-secret-key",
+        search: "  panic   button ",
+        category: "wearable-sos",
+        fetchImpl
+    });
+    await getMarketplaceProducts({
+        apiKey: "test-secret-key",
+        search: "panic button",
+        category: "personal-alarms",
+        fetchImpl
+    });
+
+    assert.deepEqual(queries, [
+        "women personal safety wearable SOS panic button panic button",
+        "women personal safety personal safety alarm keychain panic button"
+    ]);
+    clearMarketplaceCache();
+});
+
 test("Amazon is used when Google Shopping fails", async () => {
     clearMarketplaceCache();
     const requestedPaths = [];
     const products = await getMarketplaceProducts({
         apiKey: "test-secret-key",
         country: "in",
+        category: "personal-alarms",
+        search: "panic",
         fetchImpl: async (url) => {
             requestedPaths.push(url.pathname);
             if (url.pathname === "/google_shopping") {
@@ -84,6 +123,10 @@ test("Amazon is used when Google Shopping fails", async () => {
             assert.equal(url.pathname, "/amazon/search");
             assert.equal(url.searchParams.get("domain"), "in");
             assert.equal(url.searchParams.get("page"), "1");
+            assert.equal(
+                url.searchParams.get("query"),
+                "women personal safety personal safety alarm keychain panic"
+            );
             return {
                 ok: true,
                 json: async () => ({
@@ -114,6 +157,8 @@ test("Flipkart is used when Google and Amazon return no usable listings", async 
     const products = await getMarketplaceProducts({
         apiKey: "test-secret-key",
         country: "in",
+        category: "wearable-sos",
+        search: "wrist",
         fetchImpl: async (url) => {
             requestedPaths.push(url.pathname);
             if (url.pathname === "/google_shopping") {
@@ -126,6 +171,10 @@ test("Flipkart is used when Google and Amazon return no usable listings", async 
             assert.equal(
                 new URL(url.searchParams.get("url")).hostname,
                 "www.flipkart.com"
+            );
+            assert.equal(
+                new URL(url.searchParams.get("url")).searchParams.get("q"),
+                "women personal safety wearable SOS panic button wrist"
             );
             return {
                 ok: true,
@@ -162,6 +211,26 @@ test("marketplace returns a clear configuration error when no ScrapingDog key is
             fetchImpl: async () => assert.fail("provider must not be called")
         }),
         { code: "MARKETPLACE_NOT_CONFIGURED", status: 503 }
+    );
+});
+
+test("marketplace rejects unknown categories and overly long search text", async () => {
+    const fetchImpl = async () => assert.fail("invalid filters must not call a provider");
+    await assert.rejects(
+        getMarketplaceProducts({
+            apiKey: "test-secret-key",
+            category: "unknown-category",
+            fetchImpl
+        }),
+        { code: "INVALID_MARKETPLACE_CATEGORY", status: 400 }
+    );
+    await assert.rejects(
+        getMarketplaceProducts({
+            apiKey: "test-secret-key",
+            search: "x".repeat(81),
+            fetchImpl
+        }),
+        { code: "INVALID_MARKETPLACE_SEARCH", status: 400 }
     );
 });
 

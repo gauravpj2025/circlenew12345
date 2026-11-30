@@ -1,17 +1,23 @@
 const express = require("express");
 const auth = require("../middleware/auth");
 const {
-    getMarketplaceProducts
+    getMarketplaceCategories,
+    getMarketplaceProducts,
+    normalizeMarketplaceFilters
 } = require("../services/marketplaceService");
 
 const router = express.Router();
 
-router.get("/products", auth, async (_req, res) => {
+router.get("/products", auth, async (req, res) => {
     try {
-        const products = await getMarketplaceProducts();
+        const filters = normalizeMarketplaceFilters(req.query);
+        const products = await getMarketplaceProducts(filters);
         return res.json({
             category: "womens-safety",
             country: (process.env.SCRAPINGDOG_COUNTRY || "in").toLowerCase(),
+            search: filters.search,
+            selectedCategory: filters.category,
+            categories: getMarketplaceCategories(),
             products
         });
     } catch (error) {

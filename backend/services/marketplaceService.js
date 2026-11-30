@@ -1,8 +1,14 @@
-const PRODUCT_QUERY = "women personal safety gadgets alarm keychain wearable SOS device";
-const FLIPKART_QUERY = "women personal safety alarm SOS device";
+const DEFAULT_PRODUCT_QUERY = "gadgets alarm keychain wearable SOS device";
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 3500;
 const PROVIDER_BASE_URL = "https://api.scrapingdog.com";
+const MARKETPLACE_CATEGORIES = [
+    { id: "all", label: "All", query: "" },
+    { id: "personal-alarms", label: "Personal alarms", query: "personal safety alarm keychain" },
+    { id: "wearable-sos", label: "Wearable SOS", query: "wearable SOS panic button" },
+    { id: "gps-trackers", label: "GPS trackers", query: "personal GPS tracker emergency alert" },
+    { id: "travel-safety", label: "Travel safety", query: "portable door alarm travel safety device" }
+];
 const AMAZON_DOMAIN_BY_COUNTRY = {
     au: "com.au",
     br: "com.br",
@@ -24,6 +30,62 @@ class MarketplaceError extends Error {
         this.status = status;
         this.providerErrors = providerErrors;
     }
+}
+
+function normalizeMarketplaceFilters({ search = "", category = "all" } = {}) {
+    if (typeof search !== "string") {
+        throw new MarketplaceError(
+            "Search must be a text value",
+            "INVALID_MARKETPLACE_SEARCH",
+            400
+        );
+    }
+
+    const normalizedSearch = search.trim().replace(/\s+/g, " ");
+    if (normalizedSearch.length > 80) {
+        throw new MarketplaceError(
+            "Search must be 80 characters or fewer",
+            "INVALID_MARKETPLACE_SEARCH",
+            400
+        );
+    }
+
+    if (typeof category !== "string") {
+        throw new MarketplaceError(
+            "Choose a valid marketplace category",
+            "INVALID_MARKETPLACE_CATEGORY",
+            400
+        );
+    }
+
+    const normalizedCategory = MARKETPLACE_CATEGORIES.find(
+        (option) => option.id === category
+    );
+    if (!normalizedCategory) {
+        throw new MarketplaceError(
+            "Choose a valid marketplace category",
+            "INVALID_MARKETPLACE_CATEGORY",
+            400
+        );
+    }
+
+    return {
+        search: normalizedSearch,
+        category: normalizedCategory.id
+    };
+}
+
+function getMarketplaceCategories() {
+    return MARKETPLACE_CATEGORIES.map(({ id, label }) => ({ id, label }));
+}
+
+function buildProductQuery(search, categoryId) {
+    const category = MARKETPLACE_CATEGORIES.find((option) => option.id === categoryId);
+    const terms = ["women personal safety"];
+    if (category.query) terms.push(category.query);
+    if (search) terms.push(search);
+    if (!category.query && !search) terms.push(DEFAULT_PRODUCT_QUERY);
+    return terms.join(" ");
 }
 
 function safeHttpsUrl(value) {
@@ -119,31 +181,37 @@ function normalizeFlipkartProducts(response) {
         .filter(Boolean);
 }
 
-function providerRequestOptions(provider, apiKey, country) {
+function providerRequestOptions(provider, apiKey, country, productQuery) {
     const url = new URL(provider.path, PROVIDER_BASE_URL);
     url.searchParams.set("api_key", apiKey);
 
     if (provider.id === "google") {
-        url.searchParams.set("query", PRODUCT_QUERY);
+        url.searchParams.set("query", productQuery);
         url.searchParams.set("country", country);
         url.searchParams.set("language", "en");
         url.searchParams.set("safe", "active");
     } else if (provider.id === "amazon") {
-        url.searchParams.set("query", PRODUCT_QUERY);
+        url.searchParams.set("query", productQuery);
         url.searchParams.set("domain", AMAZON_DOMAIN_BY_COUNTRY[country] || country);
         url.searchParams.set("page", "1");
         url.searchParams.set("country", country);
     } else {
         const searchUrl = new URL("https://www.flipkart.com/search");
-        searchUrl.searchParams.set("q", FLIPKART_QUERY);
+        searchUrl.searchParams.set("q", productQuery);
         url.searchParams.set("url", searchUrl.toString());
     }
 
     return url;
 }
 
-async function requestProviderProducts({ provider, apiKey, country, fetchImpl }) {
-    const url = providerRequestOptions(provider, apiKey, country);
+async function requestProviderProducts({
+    provider,
+    apiKey,
+    country,
+    productQuery,
+    fetchImpl
+}) {
+    const url = providerRequestOptions(provider, apiKey, country, productQuery);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -219,6 +287,8 @@ const PROVIDERS = [
 async function getMarketplaceProducts({
     apiKey = process.env.SCRAPINGDOG_API_KEY,
     country = process.env.SCRAPINGDOG_COUNTRY || "in",
+    search = "",
+    category = "all",
     fetchImpl = globalThis.fetch
 } = {}) {
     if (typeof apiKey !== "string" || !apiKey.trim()) {
@@ -240,11 +310,18 @@ async function getMarketplaceProducts({
     }
 
     const normalizedCountry = country.toLowerCase();
-    const cached = cache.get(normalizedCountry);
+    const filters = normalizeMarketplaceFilters({ search, category });
+    const cacheKey = JSON.stringify([
+        normalizedCountry,
+        filters.category,
+        filters.search.toLowerCase()
+    ]);
+    const productQuery = buildProductQuery(filters.search, filters.category);
+    const cached = cache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) return cached.products;
 
-    if (inFlightRequests.has(normalizedCountry)) {
-        return inFlightRequests.get(normalizedCountry);
+    if (inFlightRequests.has(cacheKey)) {
+        return inFlightRequests.get(cacheKey);
     }
 
     const request = (async () => {
@@ -255,9 +332,10 @@ async function getMarketplaceProducts({
                     provider,
                     apiKey: apiKey.trim(),
                     country: normalizedCountry,
+                    productQuery,
                     fetchImpl
                 });
-                cache.set(normalizedCountry, {
+                cache.set(cacheKey, {
                     products,
                     expiresAt: Date.now() + CACHE_TTL_MS
                 });
@@ -272,9 +350,9 @@ async function getMarketplaceProducts({
             502,
             providerErrors
         );
-    })().finally(() => inFlightRequests.delete(normalizedCountry));
+    })().finally(() => inFlightRequests.delete(cacheKey));
 
-    inFlightRequests.set(normalizedCountry, request);
+    inFlightRequests.set(cacheKey, request);
     return request;
 }
 
@@ -286,7 +364,9 @@ function clearMarketplaceCache() {
 module.exports = {
     MarketplaceError,
     clearMarketplaceCache,
+    getMarketplaceCategories,
     getMarketplaceProducts,
+    normalizeMarketplaceFilters,
     normalizeAmazonProducts,
     normalizeFlipkartProducts,
     normalizeGoogleProducts
