@@ -15,6 +15,12 @@ const messageSchema = new mongoose.Schema(
             required: true
         },
 
+        clientTempId: {
+            type: String,
+            trim: true,
+            maxlength: 128
+        },
+
         text: {
             type: String,
             required: true,
@@ -22,6 +28,14 @@ const messageSchema = new mongoose.Schema(
         }
     },
     { timestamps: true }
+);
+
+messageSchema.index(
+    { poolId: 1, senderId: 1, clientTempId: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { clientTempId: { $type: "string" } }
+    }
 );
 
 const Message = mongoose.model("Message", messageSchema);

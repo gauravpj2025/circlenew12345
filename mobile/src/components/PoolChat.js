@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import api, { getErrorMessage } from "../services/api";
 import { recordDiagnostic } from "../services/diagnostics";
@@ -6,14 +6,27 @@ import { emitSocketEvent } from "../services/socket";
 import { colors } from "../theme";
 import { ErrorBanner, Panel } from "./Ui";
 
+const idString = (value) => (value == null ? "" : String(value));
 const timeLabel = (value) =>
   value ? new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+
+function upsertMessage(messages, incoming) {
+  const index = messages.findIndex((message) =>
+    (incoming.clientTempId && message.clientTempId === incoming.clientTempId) ||
+    (incoming._id && message._id === incoming._id),
+  );
+  if (index < 0) return [...messages, incoming];
+  const next = [...messages];
+  next[index] = { ...next[index], ...incoming };
+  return next;
+}
 
 export default function PoolChat({ poolId, poolStatus, socket, user }) {
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [joined, setJoined] = useState(false);
   const scrollRef = useRef(null);
   const pendingTimers = useRef(new Map());
   const active = poolStatus === "active";
@@ -74,6 +87,7 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
   };
 
   useEffect(() => {
+    if (!poolId) return undefined;
     let cancelled = false;
     const timers = pendingTimers.current;
     api.get(`/pools/${poolId}/messages`)
@@ -107,7 +121,20 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
   }, [poolId]);
 
   useEffect(() => {
-    if (!socket) return undefined;
+    if (!socket || !poolId) return undefined;
+    const messageTimers = timersRef.current;
+
+    const joinPool = () => {
+      joinedRef.current = false;
+      setJoined(false);
+      if (active) socket.emit("join-pool", idString(poolId));
+    };
+    const onPoolJoined = (data) => {
+      if (idString(data?.poolId) !== idString(poolId)) return;
+      joinedRef.current = true;
+      setJoined(true);
+      flushQueue();
+    };
     const onMessage = (message) => {
       if (message.poolId !== poolId) return;
       recordDiagnostic("success", "Chat", "Message received", { poolId });
@@ -141,17 +168,46 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
           : entry,
       ));
     };
+
+    socket.on("connect", joinPool);
+    socket.on("disconnect", onDisconnect);
+    socket.on("pool-joined", onPoolJoined);
     socket.on("new-message", onMessage);
-    socket.on("message-error", onError);
+    socket.on("message-error", onMessageError);
+    if (socket.connected) joinPool();
+
     return () => {
+      socket.off("connect", joinPool);
+      socket.off("disconnect", onDisconnect);
+      socket.off("pool-joined", onPoolJoined);
       socket.off("new-message", onMessage);
-      socket.off("message-error", onError);
+      socket.off("message-error", onMessageError);
+      joinedRef.current = false;
+      messageTimers.forEach((timer) => clearTimeout(timer));
+      messageTimers.clear();
     };
-  }, [poolId, socket]);
+  }, [active, clearTimer, confirmMessage, flushQueue, poolId, socket]);
 
   useEffect(() => {
     scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages]);
+
+  const dispatch = (messageText, clientTempId = null) => {
+    messageCounterRef.current += 1;
+    const id = clientTempId || `mobile_${clientIdPrefix}_${messageCounterRef.current}`;
+    pendingRef.current.set(id, { text: messageText, sent: false });
+    const optimisticMessage = {
+      clientTempId: id,
+      poolId,
+      senderId: { _id: currentUserId, name: user?.name || "You" },
+      text: messageText,
+      createdAt: new Date().toISOString(),
+      status: "queued",
+      errorText: null,
+    };
+    setMessages((previous) => upsertMessage(previous, optimisticMessage));
+    flushQueue();
+  };
 
   const send = () => {
     const trimmed = text.trim();
@@ -200,15 +256,20 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
       <Text style={styles.heading}>Group chat</Text>
       <Text style={styles.subheading}>Coordinate with members in this private pool.</Text>
       {error ? <ErrorBanner message={error} /> : null}
-      <ScrollView ref={scrollRef} style={styles.messages} contentContainerStyle={styles.messageContent} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        ref={scrollRef}
+        style={styles.messages}
+        contentContainerStyle={styles.messageContent}
+        keyboardShouldPersistTaps="handled"
+      >
         {loading ? (
           <ActivityIndicator color={colors.primary} />
         ) : messages.length === 0 ? (
           <Text style={styles.empty}>No messages yet. Share an update with the group.</Text>
         ) : messages.map((message, index) => {
           const sender = typeof message.senderId === "object" ? message.senderId : null;
-          const senderId = sender?._id || message.senderId;
-          const isMine = String(senderId) === String(user?._id || user?.id);
+          const senderId = idString(sender?._id || message.senderId);
+          const isMine = senderId === currentUserId;
           return (
             <View key={message._id || message.clientTempId || index} style={[styles.row, isMine && styles.rowMine]}>
               <View style={[styles.bubble, isMine ? styles.bubbleMine : styles.bubbleOther, message.status === "failed" && styles.bubbleFailed]}>
@@ -236,18 +297,13 @@ export default function PoolChat({ poolId, poolStatus, socket, user }) {
             style={styles.input}
             value={text}
             onChangeText={setText}
-            placeholder={socket?.connected ? "Type a message…" : "Reconnecting…"}
+            placeholder={socket?.connected ? (joined ? "Type a message…" : "Joining pool…") : "Reconnecting…"}
             placeholderTextColor={colors.muted}
-            editable={socket?.connected}
             maxLength={2000}
             onSubmitEditing={send}
             returnKeyType="send"
           />
-          <Pressable
-            onPress={send}
-            disabled={!text.trim() || !socket?.connected}
-            style={[styles.sendButton, (!text.trim() || !socket?.connected) && styles.sendDisabled]}
-          >
+          <Pressable onPress={send} disabled={!text.trim()} style={[styles.sendButton, !text.trim() && styles.sendDisabled]}>
             <Text style={styles.sendText}>Send</Text>
           </Pressable>
         </View>

@@ -148,12 +148,19 @@ function Home() {
             }
         };
 
+        const handleReconnect = () => refreshPoolState();
+        const handleFocus = () => refreshPoolState();
+        refreshPoolState();
         const intervalId = setInterval(refreshPoolState, 10000);
+        socket?.on("connect", handleReconnect);
+        window.addEventListener("focus", handleFocus);
         return () => {
             cancelled = true;
             clearInterval(intervalId);
+            socket?.off("connect", handleReconnect);
+            window.removeEventListener("focus", handleFocus);
         };
-    }, [currentUser, activePool?._id]);
+    }, [currentUser, activePool?._id, socket]);
 
     // ── Socket setup ─────────────────────────────────────────────────────────
     useEffect(() => {

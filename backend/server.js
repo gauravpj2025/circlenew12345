@@ -8,6 +8,7 @@ const mongoose = require("mongoose");
 const { Server } = require("socket.io");
 const poolRoutes = require("./routes/poolRoutes");
 const connectDb = require("./config/db");
+const { savePoolMessage } = require("./services/poolMessageService");
 
 const authRoutes = require("./routes/authRoutes");
 const sosRoutes = require("./routes/sosRoutes");
@@ -75,64 +76,63 @@ function idMatch(a, b) {
 
 // SOCKET CONNECTION
 io.on("connection", (socket) => {
-    console.log("User connected:", socket.userId);
+    console.info(JSON.stringify({
+        event: "socket_connected",
+        userId: socket.userId,
+        socketId: socket.id,
+        at: new Date().toISOString()
+    }));
 
     // Private room for receiving personal notifications
     socket.join(socket.userId);
 
     // SEND GROUP MESSAGE
-    socket.on("send-message", async (data) => {
-        const { poolId, text, clientTempId } = data || {};
+    socket.on("send-message", async (data, acknowledge) => {
+        const { poolId, clientTempId } = data || {};
+        const startedAt = Date.now();
         try {
-            // Basic validation
-            if (
-                typeof poolId !== "string" ||
-                typeof text !== "string" ||
-                !text.trim() ||
-                text.length > 2000
-            ) {
-                socket.emit("message-error", { clientTempId, message: "Invalid message" });
-                return;
-            }
-
-            // FIX: Use string comparison via idMatch instead of relying on Mongoose type coercion
-            const pool = await Pool.findById(poolId).lean();
-
-            if (!pool || pool.status !== "active") {
-                socket.emit("message-error", {
-                    clientTempId,
-                    message: "Pool not found or no longer active"
-                });
-                return;
-            }
-
-            const isMember = pool.members.some((m) => idMatch(m, socket.userId));
-            if (!isMember) {
-                socket.emit("message-error", {
-                    clientTempId,
-                    message: "You are not a member of this pool"
-                });
-                return;
-            }
-
-            // Save message
-            const newMessage = await Message.create({
+            const result = await savePoolMessage({
                 poolId,
-                senderId: socket.userId,
-                text: text.trim()
+                text: data?.text,
+                clientTempId,
+                userId: socket.userId
             });
 
-            await newMessage.populate("senderId", "name");
-
-            const payload = newMessage.toObject();
-            if (clientTempId) payload.clientTempId = clientTempId;
-
-            // Broadcast to entire pool room
-            io.to(poolId).emit("new-message", payload);
+            if (result.created) {
+                io.to(poolId).emit("new-message", result.message);
+            }
+            if (typeof acknowledge === "function") {
+                acknowledge({ ok: true, message: result.message });
+            }
+            console.info(JSON.stringify({
+                event: "message_persisted",
+                poolId,
+                userId: socket.userId,
+                clientTempId,
+                duplicateRetry: !result.created,
+                durationMs: Date.now() - startedAt,
+                at: new Date().toISOString()
+            }));
 
         } catch (error) {
-            console.error("Send message error:", error);
-            socket.emit("message-error", { clientTempId, message: "Message could not be sent" });
+            const failure = {
+                clientTempId,
+                code: error.code || "MESSAGE_SAVE_FAILED",
+                message: error.status ? error.message : "Message could not be sent"
+            };
+            if (typeof acknowledge === "function") {
+                acknowledge({ ok: false, error: failure });
+            }
+            socket.emit("message-error", failure);
+            console.error(JSON.stringify({
+                event: "message_failed",
+                poolId,
+                userId: socket.userId,
+                clientTempId,
+                code: failure.code,
+                durationMs: Date.now() - startedAt,
+                at: new Date().toISOString()
+            }));
         }
     });
 
@@ -192,7 +192,13 @@ io.on("connection", (socket) => {
             }
 
             socket.join(poolId);
-            console.log(`User ${socket.userId} joined pool room ${poolId}`);
+            console.info(JSON.stringify({
+                event: "pool_room_joined",
+                poolId,
+                userId: socket.userId,
+                socketId: socket.id,
+                at: new Date().toISOString()
+            }));
 
             socket.emit("pool-joined", { poolId, message: "Successfully joined emergency pool" });
 
@@ -202,8 +208,14 @@ io.on("connection", (socket) => {
         }
     });
 
-    socket.on("disconnect", () => {
-        console.log("User disconnected:", socket.userId);
+    socket.on("disconnect", (reason) => {
+        console.info(JSON.stringify({
+            event: "socket_disconnected",
+            userId: socket.userId,
+            socketId: socket.id,
+            reason,
+            at: new Date().toISOString()
+        }));
     });
 });
 
@@ -212,6 +224,7 @@ app.set("io", io);
 
 const startServer = async () => {
     await connectDb();
+    await Message.createIndexes();
     const PORT = process.env.PORT || 5000;
 server.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on port ${PORT}`);

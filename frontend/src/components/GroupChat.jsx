@@ -2,6 +2,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import API from "../config/api";
 import { formatTime } from "../utils/geo";
 
+function upsertMessage(messages, incoming) {
+    const index = messages.findIndex((message) =>
+        (incoming.clientTempId && message.clientTempId === incoming.clientTempId) ||
+        (incoming._id && message._id === incoming._id)
+    );
+    if (index === -1) return [...messages, incoming];
+    const next = [...messages];
+    next[index] = { ...next[index], ...incoming };
+    return next;
+}
+
 function GroupChat({ poolId, socket, currentUserId, currentUserName, poolStatus }) {
     const [messages, setMessages] = useState([]);
     const [newMessage, setNewMessage] = useState("");
@@ -20,6 +31,14 @@ function GroupChat({ poolId, socket, currentUserId, currentUserName, poolStatus 
         messageTimersRef.current.delete(clientTempId);
     }, []);
 
+    const confirmMessage = useCallback((message) => {
+        if (message.clientTempId) {
+            pendingMessagesRef.current.delete(message.clientTempId);
+            clearMessageTimer(message.clientTempId);
+        }
+        setMessages((prev) => upsertMessage(prev, { ...message, status: "sent", errorText: null }));
+    }, [clearMessageTimer]);
+
     const flushQueuedMessages = useCallback(() => {
         if (!socket?.connected || !joinedPoolRef.current || !isPoolActive) return;
 
@@ -33,25 +52,48 @@ function GroupChat({ poolId, socket, currentUserId, currentUserName, poolStatus 
                         : message
                 )
             );
-            socket.emit("send-message", { poolId, text: pending.text, clientTempId });
+            socket.emit(
+                "send-message",
+                { poolId, text: pending.text, clientTempId },
+                (result) => {
+                    if (result?.ok && result.message) {
+                        confirmMessage(result.message);
+                        return;
+                    }
+                    clearMessageTimer(clientTempId);
+                    pending.sent = false;
+                    setMessages((prev) =>
+                        prev.map((message) =>
+                            message.clientTempId === clientTempId
+                                ? {
+                                      ...message,
+                                      status: "failed",
+                                      errorText: result?.error?.message || "Message was rejected"
+                                  }
+                                : message
+                        )
+                    );
+                }
+            );
 
             const timer = setTimeout(() => {
+                pending.sent = false;
                 setMessages((prev) =>
                     prev.map((message) =>
                         message.clientTempId === clientTempId && message.status === "sending"
                             ? {
                                   ...message,
                                   status: "failed",
-                                  errorText: "No delivery confirmation received"
+                                  errorText: "Delivery not confirmed. Retry safely."
                               }
                             : message
                     )
                 );
                 messageTimersRef.current.delete(clientTempId);
-            }, 6000);
+            }, 12000);
             messageTimersRef.current.set(clientTempId, timer);
         });
-    }, [isPoolActive, poolId, socket]);
+    }, [clearMessageTimer, confirmMessage, isPoolActive, poolId, socket]);
 
     // Auto-scroll to latest message
     useEffect(() => {
@@ -72,9 +114,19 @@ function GroupChat({ poolId, socket, currentUserId, currentUserName, poolStatus 
                 if (!cancelled) {
                     const serverMessages = response.data.messages || [];
                     setLoadError("");
+                    serverMessages.forEach((message) => {
+                        if (message.clientTempId) {
+                            pendingMessagesRef.current.delete(message.clientTempId);
+                            clearMessageTimer(message.clientTempId);
+                        }
+                    });
                     setMessages((prev) => {
-                        const localMessages = prev.filter(
-                            (message) => !message._id && message.clientTempId
+                        const localMessages = prev.filter((message) =>
+                            !message._id &&
+                            message.clientTempId &&
+                            !serverMessages.some((serverMessage) =>
+                                serverMessage.clientTempId === message.clientTempId
+                            )
                         );
                         return [...serverMessages, ...localMessages];
                     });
@@ -98,7 +150,7 @@ function GroupChat({ poolId, socket, currentUserId, currentUserName, poolStatus 
             cancelled = true;
             if (refreshId) clearInterval(refreshId);
         };
-    }, [poolId, isPoolActive]);
+    }, [clearMessageTimer, poolId, isPoolActive]);
 
     // Join after connection and pool data are both ready, including reconnects.
     useEffect(() => {
@@ -117,26 +169,7 @@ function GroupChat({ poolId, socket, currentUserId, currentUserName, poolStatus 
         };
 
         const handleNewMessage = (message) => {
-            if (message.clientTempId) {
-                pendingMessagesRef.current.delete(message.clientTempId);
-                clearMessageTimer(message.clientTempId);
-            }
-            setMessages((prev) => {
-                if (message.clientTempId) {
-                    const idx = prev.findIndex(
-                        (item) => item.clientTempId === message.clientTempId
-                    );
-                    if (idx !== -1) {
-                        const updated = [...prev];
-                        updated[idx] = { ...message, status: "sent" };
-                        return updated;
-                    }
-                }
-                if (message._id && prev.some((item) => item._id === message._id)) {
-                    return prev;
-                }
-                return [...prev, { ...message, status: "sent" }];
-            });
+            confirmMessage(message);
         };
 
         const handleMessageError = (error) => {
@@ -161,13 +194,19 @@ function GroupChat({ poolId, socket, currentUserId, currentUserName, poolStatus 
 
         const handleDisconnect = () => {
             joinedPoolRef.current = false;
+            const queuedIds = new Set(pendingMessagesRef.current.keys());
+            pendingMessagesRef.current.forEach((pending, clientTempId) => {
+                pending.sent = false;
+                clearMessageTimer(clientTempId);
+            });
             setMessages((prev) =>
                 prev.map((message) =>
-                    message.status === "sending"
+                    queuedIds.has(message.clientTempId) &&
+                    (message.status === "sending" || message.status === "failed")
                         ? {
                               ...message,
-                              status: "failed",
-                              errorText: "Disconnected before delivery was confirmed"
+                              status: "queued",
+                              errorText: "Connection lost. Will safely retry after reconnecting."
                           }
                         : message
                 )
@@ -191,7 +230,7 @@ function GroupChat({ poolId, socket, currentUserId, currentUserName, poolStatus 
             messageTimers.forEach((timer) => clearTimeout(timer));
             messageTimers.clear();
         };
-    }, [poolId, socket, isPoolActive, clearMessageTimer, flushQueuedMessages]);
+    }, [poolId, socket, isPoolActive, clearMessageTimer, confirmMessage, flushQueuedMessages]);
 
     const dispatchMessage = (text, existingTempId = null) => {
         const clientTempId =

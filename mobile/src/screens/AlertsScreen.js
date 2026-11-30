@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppState,
+  AppState,
   ActivityIndicator,
   Alert,
   Pressable,
@@ -120,7 +121,7 @@ export default function AlertsScreen() {
     if (!token) return undefined;
     const connection = connectSocket(token);
     socketRef.current = connection;
-    connection.on("connect", () => {
+    const handleConnect = () => {
       setSocket(connection);
       setSocketConnected(true);
       const currentPool = activePoolRef.current;
@@ -217,7 +218,23 @@ export default function AlertsScreen() {
       connection.disconnect();
       socketRef.current = null;
     };
-  }, [token, loadPool]);
+  }, [token, loadPool, refreshPools]);
+
+  useEffect(() => {
+    let previousState = AppState.currentState;
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      const resumed = previousState.match(/inactive|background/) && nextState === "active";
+      previousState = nextState;
+      if (!resumed) return;
+      refreshPools();
+      const currentPool = activePoolRef.current;
+      const connection = socketRef.current;
+      if (currentPool?.status === "active" && connection?.connected) {
+        connection.emit("join-pool", idString(currentPool._id));
+      }
+    });
+    return () => subscription.remove();
+  }, [refreshPools]);
 
   useEffect(() => {
     let cancelled = false;
@@ -624,7 +641,7 @@ export default function AlertsScreen() {
               actionLoading={actionLoading}
               onAction={runPoolAction}
             />
-            <PoolChat poolId={idString(activePool._id)} poolStatus={activePool.status} socket={socket} user={user} />
+            <PoolChat key={idString(activePool._id)} poolId={idString(activePool._id)} poolStatus={activePool.status} socket={socket} user={user} />
           </View>
         ) : (
           <Panel style={styles.sosPanel}>
