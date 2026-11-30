@@ -103,12 +103,13 @@ router.post("/send", auth, async (req, res) => {
 
 nearbyUsers.forEach((user) => {
     io.to(user._id.toString()).emit("receive-sos", {
-        message: "Someone nearby needs help!",
+        message: "Emergency! Someone nearby needs help.",
         senderId: req.user.id,
         senderLocation: {
-            latitude,
-            longitude
-        }
+            latitude: latitude,
+            longitude: longitude
+        },
+        time: new Date()
     });
 });
 
