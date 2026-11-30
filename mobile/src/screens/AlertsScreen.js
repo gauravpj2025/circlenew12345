@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppState,
-  AppState,
   ActivityIndicator,
   Alert,
   Pressable,
@@ -133,7 +132,9 @@ export default function AlertsScreen() {
           poolId: idString(currentPool._id),
         });
       }
-    });
+    };
+    connection.on("connect", handleConnect);
+    if (connection.connected) handleConnect();
     connection.on("disconnect", () => setSocketConnected(false));
     connection.on("pool-invitation", (data) => {
       const poolId = idString(data.poolId);
@@ -215,6 +216,7 @@ export default function AlertsScreen() {
     });
 
     return () => {
+      connection.off("connect", handleConnect);
       connection.disconnect();
       socketRef.current = null;
     };
