@@ -15,6 +15,7 @@ import * as Location from "expo-location";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "../context/AuthContext";
 import api, { getErrorMessage } from "../services/api";
+import { recordDiagnostic } from "../services/diagnostics";
 import { colors } from "../theme";
 import { distanceMeters } from "../utils/geo";
 import { EmptyState, ErrorBanner, Panel, PrimaryButton, ScreenTitle, TextField } from "../components/Ui";
@@ -62,16 +63,21 @@ export default function ZonesScreen() {
   const [reloadCount, setReloadCount] = useState(0);
 
   const setInitialLocation = useCallback(async () => {
+    recordDiagnostic("info", "Zones", "Requesting foreground location for zone map");
     setLocationError("");
     try {
       const response = await Location.requestForegroundPermissionsAsync();
       if (response.status !== "granted") {
         setPermission("denied");
+        recordDiagnostic("warn", "Zones", "Location permission denied for zone map", {
+          status: response.status,
+        });
         setLocationError("Allow location access to center the map on your area.");
         return;
       }
       setPermission("granted");
       const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      recordDiagnostic("success", "Zones", "Map centered on current location");
       const next = {
         latitude: current.coords.latitude,
         longitude: current.coords.longitude,
@@ -84,6 +90,9 @@ export default function ZonesScreen() {
       });
     } catch (error) {
       setPermission("unavailable");
+      recordDiagnostic("error", "Zones", "Could not center zone map", {
+        code: error?.code || error?.name || "unknown",
+      });
       setLocationError(getErrorMessage(error, "Could not determine your current location."));
     }
   }, []);
@@ -136,6 +145,9 @@ export default function ZonesScreen() {
 
   const submitReview = async () => {
     if (!selectedLocation) return;
+    recordDiagnostic("info", "Zones", "Community review submission started", {
+      classification,
+    });
     setSubmitError("");
     setSubmitting(true);
     try {
@@ -147,10 +159,17 @@ export default function ZonesScreen() {
         areaLabel: areaLabel.trim(),
       });
       const newReview = response.data.review;
+      recordDiagnostic("success", "Zones", "Community review submitted", {
+        reviewId: newReview?._id,
+        classification,
+      });
       setReviews((previous) => [newReview, ...previous.filter((review) => review._id !== newReview._id)]);
       setDescription("");
       Alert.alert("Report submitted", "Your community report is now visible with its timestamp and contributor.");
     } catch (error) {
+      recordDiagnostic("error", "Zones", "Community review submission failed", {
+        status: error?.response?.status || "no response",
+      });
       setSubmitError(getErrorMessage(error, "Could not submit your zone report."));
     } finally {
       setSubmitting(false);
@@ -159,14 +178,19 @@ export default function ZonesScreen() {
 
   const submitReport = async () => {
     if (!reportId) return;
+    recordDiagnostic("info", "Zones", "Review report submission started", { reviewId: reportId });
     setReportBusy(true);
     setReportError("");
     try {
       await api.post(`/zones/reviews/${reportId}/reports`, { reason: reportReason.trim() });
+      recordDiagnostic("success", "Zones", "Review report submitted", { reviewId: reportId });
       setReportId(null);
       setReportReason("");
       Alert.alert("Report sent", "A moderator can review this community report.");
     } catch (error) {
+      recordDiagnostic("error", "Zones", "Review report submission failed", {
+        status: error?.response?.status || "no response",
+      });
       setReportError(getErrorMessage(error, "Could not report this review."));
     } finally {
       setReportBusy(false);
