@@ -76,8 +76,9 @@ The Zone Mapping map also loads nearby mapped police, hospital, clinic, fire,
 ambulance, pharmacy, and women's-support locations through the authenticated
 `GET /api/emergency-services?latitude=&longitude=&radiusMeters=` endpoint.
 This endpoint uses the server-side `SCRAPINGDOG_API_KEY` and ScrapingDog's
-Google Maps search API; it requests up to two result pages for each category,
-filters by 5/15/25 km, and caches nearby results. The expandable Emergency
+Google Maps search API; it requests one page per category with bounded
+concurrency, retries a transient rate limit once, filters by 5/15/25 km, and
+caches nearby results. The expandable Emergency
 services list opens places in Google Maps and provides India emergency (112),
 women (181), and child (1098) helpline actions. Listings may be incomplete or
 outdated.

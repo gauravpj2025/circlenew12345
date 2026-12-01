@@ -2,6 +2,7 @@ import api from "./api";
 
 export async function fetchNearbyEmergencyServices(center, radiusMeters = 15000, signal) {
   const response = await api.get("/emergency-services", {
+    timeout: 60000,
     params: {
       latitude: center.latitude,
       longitude: center.longitude,
@@ -12,7 +13,10 @@ export async function fetchNearbyEmergencyServices(center, radiusMeters = 15000,
   if (!Array.isArray(response.data.services)) {
     throw new Error("The server returned an unexpected emergency-services response.");
   }
-  return response.data.services;
+  return {
+    services: response.data.services,
+    warnings: Array.isArray(response.data.warnings) ? response.data.warnings : [],
+  };
 }
 
 export const emergencyHotlines = [

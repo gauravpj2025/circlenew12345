@@ -6,7 +6,7 @@ const router = express.Router();
 
 router.get("/", auth, async (req, res) => {
     try {
-        const services = await getNearbyEmergencyServices({
+        const { services, warnings } = await getNearbyEmergencyServices({
             latitude: req.query.latitude,
             longitude: req.query.longitude,
             radiusMeters: req.query.radiusMeters
@@ -14,6 +14,7 @@ router.get("/", auth, async (req, res) => {
         return res.json({
             source: "Google Maps via ScrapingDog",
             radiusMeters: Number(req.query.radiusMeters || 15000),
+            warnings,
             services
         });
     } catch (error) {

@@ -1,7 +1,8 @@
 const PROVIDER_URL = "https://api.scrapingdog.com/google_maps";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const REQUEST_TIMEOUT_MS = 20000;
-const MAX_RADIUS_METERS = 25000;
+const REQUEST_TIMEOUT_MS = 12000;
+const MAX_RATE_LIMIT_RETRIES = 1;
+const RATE_LIMIT_RETRY_DELAY_MS = 1500;
 const cache = new Map();
 const inFlightRequests = new Map();
 const searchCategories = [
@@ -81,10 +82,11 @@ function normalizeResult(result, category, center) {
     };
 }
 
-async function requestCategory({ category, page, location, apiKey, fetchImpl }) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    try {
+async function requestCategory({ category, location, apiKey, fetchImpl }) {
+    for (let attempt = 0; ; attempt += 1) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+        try {
         const url = new URL(PROVIDER_URL);
         url.searchParams.set("api_key", apiKey);
         url.searchParams.set("query", `${category.query} in India`);
@@ -92,13 +94,23 @@ async function requestCategory({ category, page, location, apiKey, fetchImpl }) 
         url.searchParams.set("country", "in");
         url.searchParams.set("domain", "google.co.in");
         url.searchParams.set("language", "en");
-        url.searchParams.set("page", String(page));
+        url.searchParams.set("page", "0");
         const response = await fetchImpl(url, { signal: controller.signal });
+        if (response.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
+            const retryAfterSeconds = Number(response.headers?.get?.("retry-after"));
+            const retryDelay = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+                ? Math.min(retryAfterSeconds * 1000, 5000)
+                : RATE_LIMIT_RETRY_DELAY_MS;
+            await new Promise((resolve) => setTimeout(resolve, retryDelay));
+            continue;
+        }
         if (!response.ok) {
             throw new EmergencyServicesError(
-                `Google Maps search provider returned HTTP ${response.status}`,
-                "SCRAPINGDOG_REQUEST_FAILED",
-                502
+                response.status === 429
+                    ? "ScrapingDog rate limit reached. Verify the key's plan and credits, then wait before retrying."
+                    : `Google Maps search provider returned HTTP ${response.status}`,
+                response.status === 429 ? "SCRAPINGDOG_RATE_LIMITED" : "SCRAPINGDOG_REQUEST_FAILED",
+                response.status === 429 ? 429 : 502
             );
         }
         const data = await response.json();
@@ -118,18 +130,35 @@ async function requestCategory({ category, page, location, apiKey, fetchImpl }) 
             .map((result) => normalizeResult(result, category, location))
             .filter(Boolean)
             .filter((service) => service.distanceMeters <= location.radiusMeters);
-    } catch (error) {
-        if (error instanceof EmergencyServicesError) throw error;
-        throw new EmergencyServicesError(
-            error.name === "AbortError"
-                ? "Nearby services search timed out"
-                : "Nearby services provider could not be reached",
-            error.name === "AbortError" ? "SCRAPINGDOG_TIMEOUT" : "SCRAPINGDOG_UNAVAILABLE",
-            502
-        );
-    } finally {
-        clearTimeout(timeout);
+        } catch (error) {
+            if (error instanceof EmergencyServicesError) throw error;
+            throw new EmergencyServicesError(
+                error.name === "AbortError"
+                    ? "Nearby services search timed out"
+                    : "Nearby services provider could not be reached",
+                error.name === "AbortError" ? "SCRAPINGDOG_TIMEOUT" : "SCRAPINGDOG_UNAVAILABLE",
+                502
+            );
+        } finally {
+            clearTimeout(timeout);
+        }
     }
+}
+
+async function runWithConcurrency(items, limit, handler) {
+    const results = [];
+    for (let index = 0; index < items.length; index += limit) {
+        const batch = items.slice(index, index + limit);
+        const settled = await Promise.all(batch.map(async (item) => {
+            try {
+                return { status: "fulfilled", value: await handler(item) };
+            } catch (reason) {
+                return { status: "rejected", reason };
+            }
+        }));
+        results.push(...settled);
+    }
+    return results;
 }
 
 async function getNearbyEmergencyServices({
@@ -157,15 +186,20 @@ async function getNearbyEmergencyServices({
 
     const cacheKey = `${location.latitude.toFixed(3)}:${location.longitude.toFixed(3)}:${location.radiusMeters}`;
     const cached = cache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) return cached.services;
+    if (cached && cached.expiresAt > Date.now()) return cached;
     if (inFlightRequests.has(cacheKey)) return inFlightRequests.get(cacheKey);
 
-    const request = Promise.all(searchCategories.flatMap((category) =>
-        [0, 20].map((page) =>
-            requestCategory({ category, page, location, apiKey: apiKey.trim(), fetchImpl })
-        )
-    ))
-        .then((categoryResults) => {
+    const request = runWithConcurrency(searchCategories, 2, (category) =>
+        requestCategory({ category, location, apiKey: apiKey.trim(), fetchImpl })
+    )
+        .then((settledResults) => {
+            const categoryResults = settledResults
+                .filter((result) => result.status === "fulfilled")
+                .map((result) => result.value);
+            const failures = settledResults.filter((result) => result.status === "rejected");
+            if (categoryResults.length === 0 && failures.length) {
+                throw failures[0].reason;
+            }
             const unique = new Map();
             for (const service of categoryResults.flat()) {
                 if (!unique.has(service.id)) unique.set(service.id, service);
@@ -174,8 +208,10 @@ async function getNearbyEmergencyServices({
                 first.distanceMeters - second.distanceMeters ||
                 first.name.localeCompare(second.name)
             );
-            cache.set(cacheKey, { services, expiresAt: Date.now() + CACHE_TTL_MS });
-            return services;
+            const warnings = failures.map(({ reason }) => reason.code || "SCRAPINGDOG_CATEGORY_FAILED");
+            const result = { services, warnings };
+            cache.set(cacheKey, { ...result, expiresAt: Date.now() + CACHE_TTL_MS });
+            return result;
         })
         .finally(() => inFlightRequests.delete(cacheKey));
 

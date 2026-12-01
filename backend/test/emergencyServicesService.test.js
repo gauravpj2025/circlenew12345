@@ -36,43 +36,34 @@ test("services are normalized, deduplicated and filtered to the selected radius"
         const url = new URL(input);
         calls.push(url);
         const query = url.searchParams.get("query");
-        const page = url.searchParams.get("page");
         const searchResults = query.startsWith("police")
-            ? [providerResult(
-                page === "0" ? "Local Police Station" : "Second Police Station",
-                center.latitude + (page === "0" ? 0 : 0.003),
-                center.longitude,
-                page === "0" ? "police-1" : "police-2"
-            )]
+            ? [providerResult("Local Police Station", center.latitude, center.longitude, "police-1")]
             : query.startsWith("hospital")
                 ? [
                     providerResult("Central Hospital", center.latitude + 0.001, center.longitude, "same-id"),
-                    ...(page === "0" ? [providerResult("Distant Hospital", 27.1, 76.2, "hospital-far")] : [])
+                    providerResult("Distant Hospital", 27.1, 76.2, "hospital-far")
                 ]
                 : [];
         return { ok: true, json: async () => ({ search_results: searchResults }) };
     };
 
-    const services = await getNearbyEmergencyServices({
+    const { services, warnings } = await getNearbyEmergencyServices({
         ...center,
         radiusMeters: 15000,
         apiKey: "test-secret-key",
         fetchImpl
     });
 
-    assert.equal(calls.length, 14);
+    assert.equal(calls.length, 7);
     assert.ok(calls.every((url) => url.origin === "https://api.scrapingdog.com"));
     assert.ok(calls.every((url) => url.pathname === "/google_maps"));
     assert.ok(calls.every((url) => url.searchParams.get("api_key") === "test-secret-key"));
     assert.ok(calls.every((url) => url.searchParams.get("country") === "in"));
-    assert.equal(services.length, 3);
+    assert.equal(services.length, 2);
+    assert.deepEqual(warnings, []);
     assert.deepEqual(
         services.map(({ name, type }) => [name, type]),
-        [
-            ["Local Police Station", "Police"],
-            ["Central Hospital", "Hospital"],
-            ["Second Police Station", "Police"]
-        ]
+        [["Local Police Station", "Police"], ["Central Hospital", "Hospital"]]
     );
     assert.ok(services.every((service) => Number.isInteger(service.distanceMeters)));
 });
@@ -91,9 +82,9 @@ test("search results are cached and concurrent same-area requests share provider
         getNearbyEmergencyServices(args)
     ]);
     assert.deepEqual(first, second);
-    assert.equal(calls, 14);
+    assert.equal(calls, 7);
     await getNearbyEmergencyServices(args);
-    assert.equal(calls, 14);
+    assert.equal(calls, 7);
 });
 
 test("missing key and provider failures return explicit errors", async () => {
@@ -109,6 +100,48 @@ test("missing key and provider failures return explicit errors", async () => {
             apiKey: "test-key",
             fetchImpl: async () => ({ ok: false, status: 429 })
         }),
-        { code: "SCRAPINGDOG_REQUEST_FAILED", status: 502 }
+        { code: "SCRAPINGDOG_RATE_LIMITED", status: 429 }
     );
+});
+
+test("a single transient rate limit is retried once", async () => {
+    clearEmergencyServicesCache();
+    let firstRequest = true;
+    const fetchImpl = async () => {
+        if (firstRequest) {
+            firstRequest = false;
+            return { ok: false, status: 429, headers: { get: () => null } };
+        }
+        return { ok: true, json: async () => ({ search_results: [] }) };
+    };
+    const services = await getNearbyEmergencyServices({
+        ...center,
+        radiusMeters: 5000,
+        apiKey: "test-key",
+        fetchImpl
+    });
+    assert.deepEqual(services, { services: [], warnings: [] });
+});
+
+test("available categories are returned when another search category is rate limited", async () => {
+    clearEmergencyServicesCache();
+    const result = await getNearbyEmergencyServices({
+        ...center,
+        radiusMeters: 5000,
+        apiKey: "test-key",
+        fetchImpl: async (input) => {
+            const query = new URL(input).searchParams.get("query");
+            if (query.startsWith("hospital")) {
+                return { ok: false, status: 429, headers: { get: () => null } };
+            }
+            return {
+                ok: true,
+                json: async () => ({
+                    search_results: [providerResult("Local Police Station", center.latitude, center.longitude, "police-1")]
+                })
+            };
+        }
+    });
+    assert.equal(result.services.length, 1);
+    assert.ok(result.warnings.includes("SCRAPINGDOG_RATE_LIMITED"));
 });

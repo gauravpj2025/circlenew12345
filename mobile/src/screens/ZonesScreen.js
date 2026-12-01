@@ -67,6 +67,7 @@ export default function ZonesScreen() {
   const [emergencyServices, setEmergencyServices] = useState([]);
   const [loadingServices, setLoadingServices] = useState(false);
   const [serviceError, setServiceError] = useState("");
+  const [serviceWarning, setServiceWarning] = useState("");
   const [serviceReloadCount, setServiceReloadCount] = useState(0);
   const [serviceRadius, setServiceRadius] = useState(15000);
   const [selectedServiceId, setSelectedServiceId] = useState(null);
@@ -207,10 +208,16 @@ export default function ZonesScreen() {
       setLoadingServices(true);
       setServiceError("");
       fetchNearbyEmergencyServices(region, serviceRadius, controller.signal)
-        .then((services) => {
+        .then(({ services, warnings }) => {
           setEmergencyServices(services);
+          setServiceWarning(
+            warnings.length
+              ? "Some service categories could not be loaded due to ScrapingDog rate limits. Check the API plan and credits."
+              : ""
+          );
           recordDiagnostic("success", "Zones", "Nearby emergency services loaded", {
             count: services.length,
+            warnings,
           });
         })
         .catch((error) => {
@@ -222,7 +229,9 @@ export default function ZonesScreen() {
             setServiceError(
               error?.response?.status === 404
                 ? "Nearby services API is not deployed on the server yet (HTTP 404). Deploy the backend update, then retry."
-                : getErrorMessage(error, "Could not load nearby service locations. Try again later.")
+                : error?.response?.status === 429
+                  ? "ScrapingDog is rate-limiting this key (HTTP 429). The app now uses fewer requests and retries once. Check the key's ScrapingDog plan, remaining credits, and rate limits; code cannot override a provider quota."
+                  : getErrorMessage(error, "Could not load nearby service locations. Try again later.")
             );
           }
         })
@@ -684,6 +693,11 @@ export default function ZonesScreen() {
                   <Pressable onPress={() => setServiceReloadCount((count) => count + 1)}>
                     <Text style={styles.retryText}>Retry</Text>
                   </Pressable>
+                </View>
+              ) : null}
+              {serviceWarning ? (
+                <View style={styles.serviceError}>
+                  <Text style={styles.serviceErrorText}>{serviceWarning}</Text>
                 </View>
               ) : null}
               {!loadingServices && !serviceError && emergencyServices.length === 0 ? (
