@@ -6,6 +6,7 @@ import { emitSocketEvent } from "../services/socket";
 import { colors } from "../theme";
 import { distanceMeters, formatDistance } from "../utils/geo";
 import { ErrorBanner, Panel } from "./Ui";
+import PoolMap from "./PoolMap";
 
 export default function InvitationCard({ invitation, location, socket, onAccepted, onDismissed }) {
   const [busy, setBusy] = useState(false);
@@ -70,8 +71,25 @@ export default function InvitationCard({ invitation, location, socket, onAccepte
         </View>
       </View>
       <Text style={styles.description}>
-        Join their private emergency pool to coordinate support and share live locations.
+        Nearby ringing phones are shown around the SOS location. Join to share your live location with the group.
       </Text>
+      {Array.isArray(invitation.members) && invitation.members.length > 0 ? (
+        <View style={styles.mapSection}>
+          <Text style={styles.mapTitle}>Nearby response map</Text>
+          <PoolMap
+            members={invitation.members.map((member) => (
+              member.isSelf && location
+                ? { ...member, latitude: location.latitude, longitude: location.longitude }
+                : member
+            ))}
+            center={location || invitation.senderLocation}
+            loading={false}
+            nearbyDots={invitation.ringingPhones || []}
+            height={220}
+          />
+          <Text style={styles.mapFootnote}>Ringing phones show their last shared location.</Text>
+        </View>
+      ) : null}
       <ErrorBanner message={error} />
       <View style={styles.actions}>
         <Pressable
@@ -98,6 +116,9 @@ const styles = StyleSheet.create({
   name: { color: colors.ink, fontSize: 15, fontWeight: "800" },
   meta: { color: colors.muted, fontSize: 12, marginTop: 3 },
   description: { color: colors.muted, fontSize: 13, lineHeight: 19, marginVertical: 13 },
+  mapSection: { marginBottom: 14 },
+  mapTitle: { color: colors.ink, fontSize: 13, fontWeight: "800", marginBottom: 8 },
+  mapFootnote: { color: colors.muted, fontSize: 10, marginTop: 6 },
   actions: { flexDirection: "row" },
   accept: { flex: 1, height: 44, alignItems: "center", justifyContent: "center", backgroundColor: colors.success, borderRadius: 11, marginRight: 8 },
   acceptText: { color: "#fff", fontWeight: "700" },

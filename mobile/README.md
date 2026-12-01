@@ -72,6 +72,16 @@ ground truth. Each circle is bounded to 2 km, and conflicting or overlapping
 reports remain visible rather than being silently collapsed into one safety
 score.
 
+The Zone Mapping map also loads nearby mapped police, hospital, clinic, fire,
+ambulance, pharmacy, and women's-support locations through the authenticated
+`GET /api/emergency-services?latitude=&longitude=&radiusMeters=` endpoint.
+This endpoint uses the server-side `SCRAPINGDOG_API_KEY` and ScrapingDog's
+Google Maps search API; it requests up to two result pages for each category,
+filters by 5/15/25 km, and caches nearby results. The expandable Emergency
+services list opens places in Google Maps and provides India emergency (112),
+women (181), and child (1098) helpline actions. Listings may be incomplete or
+outdated.
+
 Demo data is not seeded from the user-facing map. Operators can add eight
 clearly labeled, fictional JECRC University/Jagatpura sample reports from the
 backend directory with

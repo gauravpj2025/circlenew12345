@@ -5,9 +5,8 @@ import { colors } from "../theme";
 
 const markerColor = (marker) => (
   marker.isCreator ? "#C83F4F" :
-    marker.isRinging ? "#E18A19" :
-      marker.isNearby ? "#64748B" :
-      marker.isSelf ? "#3577B7" : "#27835A"
+    marker.isSelf ? "#3577B7" :
+      marker.isRinging ? "#E18A19" : "#27835A"
 );
 
 export default function PoolMap({
@@ -15,7 +14,7 @@ export default function PoolMap({
   center,
   loading,
   nearbyDots = [],
-  showRingingLegend = false,
+  height = 320,
 }) {
   const coordinates = useMemo(() => members.filter(
     (member) => Number.isFinite(member.latitude) && Number.isFinite(member.longitude),
@@ -76,7 +75,7 @@ export default function PoolMap({
 
   return (
     <View style={styles.wrapper}>
-      <MapView ref={mapRef} style={styles.map} initialRegion={initialRegion} showsUserLocation={Boolean(center)}>
+      <MapView ref={mapRef} style={[styles.map, { height }]} initialRegion={initialRegion} showsUserLocation={Boolean(center)}>
         {origin && (
           <Circle
             center={{ latitude: origin.latitude, longitude: origin.longitude }}
@@ -99,7 +98,7 @@ export default function PoolMap({
             key={member.id}
             coordinate={{ latitude: member.latitude, longitude: member.longitude }}
             title={`${member.name || "Member"}${member.isSelf ? " (You)" : ""}`}
-            description={member.isCreator ? "SOS sender · live location" : member.isSelf ? "Your live location" : "Accepted helper · live location"}
+            description={member.isCreator ? "SOS sender · location shared" : member.isSelf ? "You" : "Accepted helper · location shared"}
             pinColor={markerColor(member)}
           />
         ))}
@@ -112,7 +111,7 @@ export default function PoolMap({
               title={person.name || "Nearby user"}
               description={isRinging
                 ? "SOS alert sent · last known location"
-                : "Nearby SafeCircle user · not in the pool"}
+                : "Nearby SafeCircle user"}
               pinColor={markerColor(person)}
             />
           );
@@ -137,12 +136,7 @@ export default function PoolMap({
         <Legend color="#C83F4F" label="SOS" />
         <Legend color="#3577B7" label="You" />
         <Legend color="#27835A" label="Helper" />
-        {showRingingLegend || visibleNearbyDots.some((person) => person.isRinging)
-          ? <Legend color="#E18A19" label="Ringing" />
-          : null}
-        {visibleNearbyDots.some((person) => !person.isRinging)
-          ? <Legend color="#64748B" label="Nearby" />
-          : null}
+        <Legend color="#E18A19" label="Ringing" />
       </View>
     </View>
   );

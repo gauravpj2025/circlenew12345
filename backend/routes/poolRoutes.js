@@ -15,7 +15,70 @@ const populatePool = (query) =>
     query
         .populate("creator", "_id name location lastLocationUpdate")
         .populate("members", "_id name location lastLocationUpdate")
-        .populate("invitations.user", "_id name");
+        .populate("invitations.user", "_id name location lastLocationUpdate");
+
+function mapLocation(user) {
+    const coordinates = user?.location?.coordinates;
+    if (!Array.isArray(coordinates) || coordinates.length !== 2) {
+        return { latitude: null, longitude: null };
+    }
+    return { latitude: coordinates[1], longitude: coordinates[0] };
+}
+
+function invitedPoolMap(pool, currentUserId) {
+    const creatorId = idStr(pool.creator?._id);
+    const members = (pool.members || []).map((member) => {
+        const { latitude, longitude } = mapLocation(member);
+        const id = idStr(member._id);
+        const creatorFallback = id === creatorId ? pool.sosLocation : null;
+        return {
+            id,
+            name: member.name,
+            latitude: latitude ?? creatorFallback?.latitude ?? null,
+            longitude: longitude ?? creatorFallback?.longitude ?? null,
+            isCreator: id === creatorId,
+            isSelf: id === currentUserId,
+            isRinging: false
+        };
+    });
+
+    if (!members.some((member) => member.isCreator) && pool.sosLocation) {
+        members.unshift({
+            id: creatorId,
+            name: pool.creator?.name || "SOS sender",
+            latitude: pool.sosLocation.latitude,
+            longitude: pool.sosLocation.longitude,
+            isCreator: true,
+            isSelf: creatorId === currentUserId,
+            isRinging: false
+        });
+    }
+
+    const ringingPhones = (pool.invitations || [])
+        .filter((invitation) => invitation.status === "pending")
+        .map((invitation) => {
+            const person = invitation.user;
+            const { latitude, longitude } = mapLocation(person);
+            return {
+                id: idStr(person?._id),
+                name: person?.name || "Nearby helper",
+                latitude,
+                longitude,
+                isCreator: false,
+                isSelf: idStr(person?._id) === currentUserId,
+                isRinging: true
+            };
+        })
+        .filter((person) => person.id);
+
+    return {
+        members: [
+            ...members,
+            ...ringingPhones.filter((person) => person.isSelf)
+        ],
+        ringingPhones: ringingPhones.filter((person) => !person.isSelf)
+    };
+}
 
 async function handlePoolEnd(req, res, newStatus, eventName, successMessage) {
     try {
@@ -76,6 +139,8 @@ router.get("/active", auth, async (req, res) => {
             invitations: { $elemMatch: { user: req.user.id, status: "pending" } }
         })
             .populate("creator", "_id name")
+            .populate("members", "_id name location lastLocationUpdate")
+            .populate("invitations.user", "_id name location lastLocationUpdate")
             .sort({ createdAt: -1 });
 
         const pendingInvitations = pendingPools.map((pool) => ({
@@ -84,6 +149,7 @@ router.get("/active", auth, async (req, res) => {
             senderName: pool.creator?.name || "Someone",
             message: "Someone nearby needs help. Join their emergency pool.",
             senderLocation: pool.sosLocation || null,
+            ...invitedPoolMap(pool, req.user.id),
             createdAt: pool.createdAt
         }));
 
@@ -290,3 +356,4 @@ router.get("/:poolId/messages", auth, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.invitedPoolMap = invitedPoolMap;

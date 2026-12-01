@@ -15,15 +15,16 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
-import MapView, { Circle } from "react-native-maps";
+import MapView, { Circle, Marker } from "react-native-maps";
 import * as Location from "expo-location";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useAuth } from "../context/AuthContext";
 import api, { getErrorMessage } from "../services/api";
 import { recordDiagnostic } from "../services/diagnostics";
 import { colors } from "../theme";
-import { distanceMeters } from "../utils/geo";
+import { distanceMeters, formatDistance } from "../utils/geo";
 import { ErrorBanner, PrimaryButton, TextField } from "../components/Ui";
+import { emergencyHotlines, fetchNearbyEmergencyServices } from "../services/emergencyServices";
 
 const classificationOptions = [
   { value: "RED", label: "High concern", color: "#C83F4F", background: "#FFF0F1" },
@@ -31,6 +32,7 @@ const classificationOptions = [
   { value: "GREEN", label: "Low concern", color: "#217A52", background: "#EAF7EF" },
 ];
 const radiusOptions = [100, 250, 500, 1000, 2000];
+const emergencySearchRadii = [5000, 15000, 25000];
 
 const toDateLabel = (value) => {
   const date = new Date(value);
@@ -50,6 +52,7 @@ function getViewport(region) {
 export default function ZonesScreen() {
   const { user } = useAuth();
   const mapRef = useRef(null);
+  const lastServiceSearch = useRef(null);
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const sheetHeight = Math.min(windowHeight * 0.82, 760);
@@ -61,6 +64,13 @@ export default function ZonesScreen() {
   const [selectedLocation, setSelectedLocation] = useState(null);
   const [reviews, setReviews] = useState([]);
   const [zones, setZones] = useState([]);
+  const [emergencyServices, setEmergencyServices] = useState([]);
+  const [loadingServices, setLoadingServices] = useState(false);
+  const [serviceError, setServiceError] = useState("");
+  const [serviceReloadCount, setServiceReloadCount] = useState(0);
+  const [serviceRadius, setServiceRadius] = useState(15000);
+  const [selectedServiceId, setSelectedServiceId] = useState(null);
+  const [sheetMode, setSheetMode] = useState("report");
   const [radiusZonesSupported, setRadiusZonesSupported] = useState(null);
   const [loadingReviews, setLoadingReviews] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -179,6 +189,53 @@ export default function ZonesScreen() {
     };
   }, [region, reloadCount]);
 
+  useEffect(() => {
+    if (!region) return undefined;
+    const previousSearch = lastServiceSearch.current;
+    const forcedReload = previousSearch && previousSearch.reloadCount !== serviceReloadCount;
+    if (
+      previousSearch &&
+      !forcedReload &&
+      previousSearch.radiusMeters === serviceRadius &&
+      distanceMeters(previousSearch.center, region) < 1000
+    ) {
+      return undefined;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      lastServiceSearch.current = { center: region, radiusMeters: serviceRadius, reloadCount: serviceReloadCount };
+      setLoadingServices(true);
+      setServiceError("");
+      fetchNearbyEmergencyServices(region, serviceRadius, controller.signal)
+        .then((services) => {
+          setEmergencyServices(services);
+          recordDiagnostic("success", "Zones", "Nearby emergency services loaded", {
+            count: services.length,
+          });
+        })
+        .catch((error) => {
+          if (error?.name !== "AbortError" && error?.code !== "ERR_CANCELED") {
+            recordDiagnostic("error", "Zones", "Nearby emergency services could not load", {
+              status: error?.response?.status || "no response",
+              message: error?.message || "unknown",
+            });
+            setServiceError(
+              error?.response?.status === 404
+                ? "Nearby services API is not deployed on the server yet (HTTP 404). Deploy the backend update, then retry."
+                : getErrorMessage(error, "Could not load nearby service locations. Try again later.")
+            );
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setLoadingServices(false);
+        });
+    }, 1200);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [region, serviceRadius, serviceReloadCount]);
+
   const classificationInfo = (value) =>
     classificationOptions.find((option) => option.value === value) || classificationOptions[1];
 
@@ -232,6 +289,41 @@ export default function ZonesScreen() {
       latitudeDelta: region?.latitudeDelta || 0.035,
       longitudeDelta: region?.longitudeDelta || 0.035,
     }, 350);
+  };
+
+  const openServiceOnMap = async (service) => {
+    setSelectedServiceId(service.id);
+    const isHotline = service.hotline === true;
+    const target = isHotline
+      ? `tel:${service.phone}`
+      : `https://www.google.com/maps/search/?api=1&query=${service.latitude},${service.longitude}`;
+    try {
+      await Linking.openURL(target);
+    } catch (error) {
+      Alert.alert(
+        isHotline ? "Unable to open phone" : "Unable to open Google Maps",
+        error?.message || "Please try again."
+      );
+    }
+  };
+
+  const selectEmergencyService = (service) => {
+    setSelectedServiceId(service.id);
+    if (Number.isFinite(service.latitude) && Number.isFinite(service.longitude)) {
+      mapRef.current?.animateToRegion({
+        latitude: service.latitude,
+        longitude: service.longitude,
+        latitudeDelta: region?.latitudeDelta || 0.035,
+        longitudeDelta: region?.longitudeDelta || 0.035,
+      }, 350);
+    }
+    openServiceOnMap(service);
+  };
+
+  const clearSelection = () => {
+    setSelectedLocation(null);
+    setSubmitError("");
+    setSheetExpanded(false);
   };
 
   const submitReview = async () => {
@@ -303,6 +395,8 @@ export default function ZonesScreen() {
           onPress={(event) => {
             const { latitude, longitude } = event.nativeEvent.coordinate;
             setSelectedLocation({ latitude, longitude });
+            setSheetMode("report");
+            setSelectedServiceId(null);
             setSubmitError("");
             setSheetExpanded(true);
           }}
@@ -350,6 +444,25 @@ export default function ZonesScreen() {
               strokeWidth={1.5}
             />
           ) : null}
+          {emergencyServices.map((service) => (
+            <Marker
+              key={service.id}
+              coordinate={{ latitude: service.latitude, longitude: service.longitude }}
+              tracksViewChanges={false}
+              onPress={() => {
+                setSelectedServiceId(service.id);
+                setSheetMode("services");
+                setSheetExpanded(true);
+              }}
+            >
+              <View style={[
+                styles.serviceMapMarker,
+                selectedServiceId === service.id && styles.serviceMapMarkerSelected,
+              ]}>
+                <Ionicons name={service.icon} size={15} color={colors.primaryDark} />
+              </View>
+            </Marker>
+          ))}
         </MapView>
       ) : (
         <View style={styles.mapLoading}>
@@ -384,6 +497,34 @@ export default function ZonesScreen() {
       </View>
 
       <View style={[styles.mapButtons, { top: insets.top + 72 }]}>
+        <Pressable
+          style={styles.mapButton}
+          onPress={() => {
+            setSheetMode("services");
+            setSheetExpanded(true);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Show nearby emergency services"
+        >
+          <Ionicons name="medical" size={20} color={colors.primary} />
+          <View style={styles.serviceCountBadge}>
+            <Text style={styles.serviceCountText}>
+            {emergencyServices.length + emergencyHotlines.length > 99
+              ? "99+"
+              : emergencyServices.length + emergencyHotlines.length}
+            </Text>
+          </View>
+        </Pressable>
+        {selectedLocation ? (
+          <Pressable
+            style={styles.mapButton}
+            onPress={clearSelection}
+            accessibilityRole="button"
+            accessibilityLabel="Remove selected area"
+          >
+            <Ionicons name="close" size={21} color={colors.ink} />
+          </Pressable>
+        ) : null}
         <Pressable
           style={styles.mapButton}
           onPress={setInitialLocation}
@@ -434,14 +575,24 @@ export default function ZonesScreen() {
             {sheetExpanded ? (
               <View style={styles.headingRow}>
                 <View style={styles.headingText}>
-                  <Text style={styles.eyebrow}>COMMUNITY MAP</Text>
+                  <Text style={styles.eyebrow}>
+                    {sheetMode === "services" ? "NEARBY HELP" : "COMMUNITY MAP"}
+                  </Text>
                   <Text style={styles.headingTitle}>
-                    {selectedLocation ? "Report this area" : "Explore reported areas"}
+                    {sheetMode === "services"
+                      ? "Emergency services"
+                      : selectedLocation ? "Report this area" : "Explore reported areas"}
                   </Text>
                 </View>
                 <View style={styles.reportCount}>
-                  <Text style={styles.reportCountValue}>{loadingReviews ? "…" : reviews.length}</Text>
-                  <Text style={styles.reportCountLabel}>reports</Text>
+                  <Text style={styles.reportCountValue}>
+                    {sheetMode === "services"
+                      ? loadingServices ? "…" : emergencyServices.length + emergencyHotlines.length
+                      : loadingReviews ? "…" : reviews.length}
+                  </Text>
+                  <Text style={styles.reportCountLabel}>
+                    {sheetMode === "services" ? "nearby" : "reports"}
+                  </Text>
                 </View>
               </View>
             ) : null}
@@ -455,6 +606,117 @@ export default function ZonesScreen() {
           keyboardShouldPersistTaps="handled"
           nestedScrollEnabled
         >
+          {sheetExpanded ? (
+            <View style={styles.sheetTabs}>
+              <Pressable
+                onPress={() => setSheetMode("report")}
+                style={[styles.sheetTab, sheetMode === "report" && styles.sheetTabSelected]}
+              >
+                <Text style={[styles.sheetTabText, sheetMode === "report" && styles.sheetTabTextSelected]}>
+                  Map report
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setSheetMode("services")}
+                style={[styles.sheetTab, sheetMode === "services" && styles.sheetTabSelected]}
+              >
+                <Text style={[styles.sheetTabText, sheetMode === "services" && styles.sheetTabTextSelected]}>
+                  Emergency services
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+          {sheetMode === "services" ? (
+            <>
+              <Text style={styles.serviceIntro}>
+                Nearby mapped services. Tap a place to open it in Google Maps.
+              </Text>
+              <Text style={styles.serviceSectionTitle}>Emergency numbers · India</Text>
+              {emergencyHotlines.map((hotline) => (
+                <Pressable
+                  key={hotline.id}
+                  style={styles.serviceRow}
+                  onPress={() => openServiceOnMap(hotline)}
+                >
+                  <View style={[styles.serviceIcon, styles.hotlineIcon]}>
+                    <Ionicons name={hotline.icon} size={17} color={colors.primary} />
+                  </View>
+                  <View style={styles.serviceCopy}>
+                    <Text style={styles.serviceName}>{hotline.name}</Text>
+                    <Text style={styles.serviceType}>{hotline.type}</Text>
+                  </View>
+                  <Text style={styles.hotlineNumber}>{hotline.phone}</Text>
+                  <Ionicons name="call-outline" size={16} color={colors.primary} />
+                </Pressable>
+              ))}
+              <View style={styles.serviceListHeading}>
+                <Text style={styles.serviceSectionTitle}>Nearby places</Text>
+                <Text style={styles.serviceRadius}>Search distance</Text>
+              </View>
+              <View style={styles.serviceRadiusOptions}>
+                {emergencySearchRadii.map((radius) => (
+                  <Pressable
+                    key={radius}
+                    onPress={() => setServiceRadius(radius)}
+                    style={[
+                      styles.serviceRadiusChip,
+                      radius === serviceRadius && styles.serviceRadiusChipSelected,
+                    ]}
+                  >
+                    <Text style={[
+                      styles.serviceRadiusChipText,
+                      radius === serviceRadius && styles.serviceRadiusChipTextSelected,
+                    ]}>
+                      {radius / 1000} km
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              {loadingServices ? (
+                <View style={styles.serviceLoading}>
+                  <ActivityIndicator size="small" color={colors.primary} />
+                  <Text style={styles.serviceLoadingText}>Finding nearby services…</Text>
+                </View>
+              ) : null}
+              {serviceError ? (
+                <View style={styles.serviceError}>
+                  <Text style={styles.serviceErrorText}>{serviceError}</Text>
+                  <Pressable onPress={() => setServiceReloadCount((count) => count + 1)}>
+                    <Text style={styles.retryText}>Retry</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+              {!loadingServices && !serviceError && emergencyServices.length === 0 ? (
+                <Text style={styles.emptyText}>No mapped services found within {serviceRadius / 1000} km. This list may not be complete.</Text>
+              ) : null}
+              {emergencyServices.map((service) => (
+                <Pressable
+                  key={service.id}
+                  style={[
+                    styles.serviceRow,
+                    selectedServiceId === service.id && styles.serviceRowSelected,
+                  ]}
+                  onPress={() => selectEmergencyService(service)}
+                >
+                  <View style={styles.serviceIcon}>
+                    <Ionicons name={service.icon} size={17} color={colors.primary} />
+                  </View>
+                  <View style={styles.serviceCopy}>
+                    <Text style={styles.serviceName} numberOfLines={1}>{service.name}</Text>
+                    <Text style={styles.serviceType}>
+                      {service.type}{service.address ? ` · ${service.address}` : ""}
+                    </Text>
+                  </View>
+                  <Text style={styles.serviceDistance}>{formatDistance(service.distanceMeters)}</Text>
+                  <Ionicons name="open-outline" size={15} color={colors.primary} />
+                </Pressable>
+              ))}
+              <Text style={styles.osmAttribution}>
+                Google Maps places via ScrapingDog. Up to 40 results per category; listings may be incomplete or outdated.
+              </Text>
+            </>
+          ) : (
+            <>
           <View style={styles.disclaimer}>
             <Ionicons name="information-circle-outline" size={17} color={colors.warning} />
             <Text style={styles.disclaimerText}>
@@ -626,6 +888,8 @@ export default function ZonesScreen() {
               </View>
             );
           })}
+            </>
+          )}
         </ScrollView>
       </Animated.View>
     </SafeAreaView>
@@ -666,6 +930,41 @@ const styles = StyleSheet.create({
     shadowRadius: 9,
     shadowOffset: { width: 0, height: 3 },
     elevation: 4,
+  },
+  serviceCountBadge: {
+    position: "absolute",
+    top: -3,
+    right: -3,
+    minWidth: 17,
+    height: 17,
+    borderRadius: 9,
+    paddingHorizontal: 3,
+    backgroundColor: colors.primary,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1.5,
+    borderColor: "#FFFFFF",
+  },
+  serviceCountText: { color: "#FFFFFF", fontSize: 8, fontWeight: "900" },
+  serviceMapMarker: {
+    width: 31,
+    height: 31,
+    borderRadius: 16,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+    shadowColor: "#173B30",
+    shadowOpacity: 0.24,
+    shadowRadius: 5,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 5,
+  },
+  serviceMapMarkerSelected: {
+    backgroundColor: "#DDF3E9",
+    borderColor: colors.primary,
+    transform: [{ scale: 1.12 }],
   },
   legend: {
     position: "absolute",
@@ -711,6 +1010,48 @@ const styles = StyleSheet.create({
   sheetScroll: { flex: 1 },
   sheetScrollHidden: { opacity: 0 },
   sheetContent: { paddingHorizontal: 18, paddingBottom: 20 },
+  sheetTabs: {
+    flexDirection: "row",
+    padding: 4,
+    backgroundColor: "#F1F5F3",
+    borderRadius: 12,
+    marginBottom: 12,
+  },
+  sheetTab: { flex: 1, minHeight: 34, alignItems: "center", justifyContent: "center", borderRadius: 9 },
+  sheetTabSelected: { backgroundColor: "#FFFFFF", shadowColor: "#132B23", shadowOpacity: 0.08, shadowRadius: 4, elevation: 1 },
+  sheetTabText: { color: colors.muted, fontSize: 11, fontWeight: "700" },
+  sheetTabTextSelected: { color: colors.primaryDark },
+  serviceIntro: { color: colors.muted, fontSize: 11, lineHeight: 16, marginBottom: 12 },
+  serviceSectionTitle: { color: colors.ink, fontSize: 12, fontWeight: "800" },
+  serviceListHeading: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 16, marginBottom: 3 },
+  serviceRadius: { color: colors.muted, fontSize: 10 },
+  serviceRadiusOptions: { flexDirection: "row", gap: 7, marginTop: 8, marginBottom: 8 },
+  serviceRadiusChip: { borderWidth: 1, borderColor: colors.border, paddingVertical: 6, paddingHorizontal: 12, borderRadius: 10 },
+  serviceRadiusChipSelected: { backgroundColor: colors.primary, borderColor: colors.primary },
+  serviceRadiusChipText: { color: colors.muted, fontSize: 10, fontWeight: "700" },
+  serviceRadiusChipTextSelected: { color: "#FFFFFF" },
+  serviceRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    minHeight: 62,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+    gap: 10,
+    paddingVertical: 8,
+  },
+  serviceRowSelected: { backgroundColor: "#F3F8F5" },
+  serviceIcon: { width: 36, height: 36, borderRadius: 12, backgroundColor: "#EAF4EF", alignItems: "center", justifyContent: "center" },
+  hotlineIcon: { backgroundColor: "#E3F1EB" },
+  serviceCopy: { flex: 1 },
+  serviceName: { color: colors.ink, fontSize: 12, fontWeight: "750" },
+  serviceType: { color: colors.muted, fontSize: 10, lineHeight: 14, marginTop: 2 },
+  hotlineNumber: { color: colors.primary, fontSize: 15, fontWeight: "900", marginRight: 1 },
+  serviceDistance: { color: colors.muted, fontSize: 10, fontWeight: "700" },
+  serviceLoading: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 16 },
+  serviceLoadingText: { color: colors.muted, fontSize: 11 },
+  serviceError: { paddingVertical: 10 },
+  serviceErrorText: { color: colors.danger, fontSize: 11, lineHeight: 16 },
+  osmAttribution: { color: colors.muted, fontSize: 9, lineHeight: 13, marginTop: 14 },
   disclaimer: { flexDirection: "row", alignItems: "center", backgroundColor: colors.warningSoft, padding: 9, borderRadius: 11, marginBottom: 12 },
   disclaimerText: { flex: 1, color: colors.warning, fontSize: 10, lineHeight: 15, marginLeft: 6 },
   serverNotice: { flexDirection: "row", alignItems: "center", gap: 7, backgroundColor: colors.warningSoft, borderRadius: 10, padding: 9, marginBottom: 12 },

@@ -171,6 +171,7 @@ export default function AlertsScreen() {
           createdAt: new Date().toISOString(),
         }, ...previous];
       });
+      refreshPools();
       Alert.alert("Nearby SOS", `${data.senderName || "Someone"} needs help nearby. Review the invitation in Alerts.`);
     });
     connection.on("pool-joined", (data) => {
@@ -403,18 +404,35 @@ export default function AlertsScreen() {
     });
   }, [activePool, memberLocations, myLocation, user]);
   const mapNearbyDots = useMemo(() => {
-    const pendingInviteeIds = new Set(
-      (activePool?.invitations || [])
-        .filter((invitation) => invitation.status === "pending")
-        .map((invitation) => idString(
-          typeof invitation.user === "object" ? invitation.user?._id : invitation.user,
-        )),
-    );
-    return nearbyDots.map((person) => ({
-      ...person,
-      isNearby: true,
-      isRinging: pendingInviteeIds.has(idString(person._id || person.id)),
-    }));
+    const pendingInvitations = (activePool?.invitations || [])
+      .filter((invitation) => invitation.status === "pending");
+    const pendingInviteeIds = new Set(pendingInvitations.map((invitation) =>
+      idString(typeof invitation.user === "object" ? invitation.user?._id : invitation.user),
+    ));
+    const liveLocations = new Map(nearbyDots.map((person) => [
+      idString(person._id || person.id),
+      person,
+    ]));
+    const poolInvitees = pendingInvitations.map((invitation) => {
+      const person = invitation.user;
+      const id = idString(typeof person === "object" ? person?._id : person);
+      const live = liveLocations.get(id);
+      const coordinates = person?.location?.coordinates;
+      return {
+        ...(typeof person === "object" ? person : {}),
+        ...(live || {}),
+        _id: id,
+        name: person?.name || live?.name || "Nearby helper",
+        latitude: live?.latitude ?? coordinates?.[1] ?? null,
+        longitude: live?.longitude ?? coordinates?.[0] ?? null,
+        isRinging: true,
+        isNearby: true,
+      };
+    });
+    const extraPendingInvitees = nearbyDots
+      .filter((person) => pendingInviteeIds.has(idString(person._id || person.id)) &&
+        !poolInvitees.some((invitee) => invitee._id === idString(person._id || person.id)));
+    return [...poolInvitees, ...extraPendingInvitees];
   }, [activePool?.invitations, nearbyDots]);
   const ringingPhonesCount = (activePool?.invitations || []).filter(
     (invitation) => invitation.status === "pending",
@@ -689,8 +707,7 @@ export default function AlertsScreen() {
                   members={markerList}
                   center={myLocation}
                   loading={permission !== "granted"}
-                  nearbyDots={isPoolCreator ? mapNearbyDots : []}
-                  showRingingLegend={Boolean(isPoolCreator)}
+                  nearbyDots={mapNearbyDots}
                 />
                 <View style={styles.mapSummary}>
                   <Text style={styles.mapSummaryText}>
